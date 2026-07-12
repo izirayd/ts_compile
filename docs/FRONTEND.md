@@ -1,13 +1,13 @@
 # TypeScript frontend
 
-`tsc_frontend` — независимый от x64 и runtime C++20 frontend. Он принимает
-UTF-8 source, строит arena AST, связывает executable subset и формирует
-semantic lowering view. Обычные lexical, syntax и binding ошибки возвращаются
-как diagnostics, а не C++ exceptions.
+`tsc_frontend` is a C++20 frontend independent of x64 and the runtime. It accepts
+UTF-8 source text, builds an arena-based AST, binds the executable subset, and
+produces a semantic-lowering view. Ordinary lexical, syntax, and binding errors
+are returned as diagnostics rather than C++ exceptions.
 
-## Публичный pipeline
+## Public pipeline
 
-```cpp
+~~~cpp
 #include <tsc/frontend/binder.hpp>
 #include <tsc/frontend/lowering.hpp>
 #include <tsc/frontend/parser.hpp>
@@ -24,238 +24,254 @@ if (tree.has_errors()) {
 const auto& root = tree.node(tree.root());
 for (const auto child : root.children) {
     const auto& statement = tree.node(child.node);
-    // SyntaxKind + ChildRole задают стабильную структуру узла.
+    // SyntaxKind + ChildRole define a stable node structure.
 }
 
 auto syntax = std::make_shared<const tsc::frontend::SyntaxTree>(std::move(tree));
 auto binding = std::make_shared<const tsc::frontend::BindingResult>(
     tsc::frontend::bind(syntax));
 auto lowered = tsc::frontend::lower(binding);
-```
+~~~
 
-`SyntaxTree` владеет source, токенами, диагностикой и всеми узлами. Parser-issued
-`NodeId` содержит arena cookie: передача id другому tree обнаруживается как
-ошибка. Id действителен, пока живёт соответствующий tree. Узлы доступны только
-для чтения; методы, возвращающие `span`/`string_view`/reference, удалены для
-rvalue-владельцев, поэтому view из временного `parse(...)` получить нельзя.
-`SourceSpan` — полуинтервал байтов UTF-8 `[begin, end)`. `SourceText::position_at`
-преобразует byte offset в zero-based line/UTF-16 column для debugger/LSP.
-Cooked string/template `Token::value` сохраняет lone UTF-16 surrogates как
-WTF-8. Runtime сохраняет UTF-8/WTF-8 spelling, но equality и hash вычисляет по
-декодированной последовательности UTF-16 code units: UTF-8 spelling astral scalar
-и эквивалентный WTF-8 surrogate-pair spelling обозначают одну строку и один
-property key. `dump()` печатает lone surrogate как `\uD800` и всегда остаётся
-UTF-8.
-У template span с invalid escape в tagged template установлен
-`NodeFlags::cooked_missing`: это соответствует cooked `undefined`, при этом raw
-spelling доступен через source span.
+`SyntaxTree` owns the source text, tokens, diagnostics, and every node. A
+parser-issued `NodeId` contains an arena cookie, so passing an ID to another tree
+is detected as an error. An ID remains valid while its tree is alive. Nodes are
+read-only; methods returning a `span`, `string_view`, or reference are deleted for
+rvalue owners, so a view cannot be obtained from a temporary `parse(...)` result.
+`SourceSpan` is a half-open UTF-8 byte range `[begin, end)`.
+`SourceText::position_at` converts a byte offset into a zero-based line/UTF-16
+column for debuggers and LSP.
 
-Для отладки `SyntaxTree::dump()` выдаёт детерминированное дерево. Это формат для
-диагностики и golden tests, не сериализационный ABI.
+A cooked string/template `Token::value` preserves lone UTF-16 surrogates as
+WTF-8. The runtime preserves UTF-8/WTF-8 spelling, but computes equality and
+hashing from the decoded UTF-16-code-unit sequence: UTF-8 spelling of an astral
+scalar and the equivalent WTF-8 surrogate-pair spelling denote the same string
+and property key. `dump()` prints a lone surrogate as `\uD800` and is always
+UTF-8. A template span with an invalid escape in a tagged template has
+`NodeFlags::cooked_missing` set; this represents cooked `undefined` while the raw
+spelling remains available through the source span.
 
-## Лексические цели
+For debugging, `SyntaxTree::dump()` emits a deterministic tree. It is a
+diagnostic and golden-test format, not a serialization ABI.
 
-Обычный `Lexer::scan()` намеренно возвращает `/` как `slash` и первый `>` как
-`greater_than`. Только parser знает, начинается ли в данной позиции regexp или
-закрывается generic. Поэтому ему доступны:
+## Lexical goals
 
-- `rescan_regular_expression()` для regexp в prefix-позиции;
-- `rescan_template_continuation()` после выражения `${...}`;
-- `rescan_greater_than()` для `>=`, `>>`, `>>=`, `>>>`, `>>>=` в expression.
+Ordinary `Lexer::scan()` deliberately returns `/` as `slash` and the first `>` as
+`greater_than`. Only the parser knows whether the position begins a regexp or
+closes a generic. It therefore has:
 
-`lex()`/`scan_all()` — удобный самостоятельный проход с lexical-goal эвристикой,
-а не входной token cache parser. Результат parser остаётся авторитетным для
-неоднозначных `/` и составных `>`; точный низкоуровневый контракт дают
-`scan()` + contextual rescan methods.
+- `rescan_regular_expression()` for a regexp in prefix position;
+- `rescan_template_continuation()` after a template-substitution expression;
+- `rescan_greater_than()` for `>=`, `>>`, `>>=`, `>>>`, and `>>>=` in an
+  expression.
 
-## Текущий синтаксический охват
+`lex()`/`scan_all()` are convenient standalone passes using lexical-goal
+heuristics, rather than the parser's input token cache. The parser result remains
+authoritative for ambiguous `/` and compound `>` tokens; `scan()` plus the
+contextual rescan methods provide the precise low-level contract.
 
-Frontend разбирает:
+## Current syntactic coverage
 
-- literals, regexp и вложенные template literals;
-- unary/update/binary/logical/conditional/assignment/comma expressions;
-- functions, async/generator и generic arrows, calls/`new`, `new.target`,
-  `instanceof`, member/index access,
-  optional chains, `await`, `yield`, `as`, `satisfies`, non-null и type assertions;
-- arrays/objects, spread/rest и binding patterns;
-- blocks, variables, `if`, loops, `switch`, jumps, labels и exceptions;
-- classes с generics, inheritance, fields, methods, accessors, private/computed
-  names, parameter properties, index signatures, decorators и static blocks;
-- interfaces, type aliases, enums, ambient namespaces/modules;
-- ES modules, type-only import/export, import-equals и export assignment;
+The frontend parses:
+
+- literals, regexps, and nested template literals;
+- unary, update, binary, logical, conditional, assignment, and comma
+  expressions;
+- functions, async/generator and generic arrows, calls/`new`, `new.target`,
+  `instanceof`, member/index access, optional chains, `await`, `yield`, `as`,
+  `satisfies`, non-null assertions, and type assertions;
+- arrays/objects, spread/rest, and binding patterns;
+- blocks, variables, `if`, loops, `switch`, jumps, labels, and exceptions;
+- classes with generics, inheritance, fields, methods, accessors,
+  private/computed names, parameter properties, index signatures, decorators,
+  and static blocks;
+- interfaces, type aliases, enums, and ambient namespaces/modules;
+- ES modules, type-only import/export, import-equals, and export assignment;
 - primitive/reference/literal, union/intersection/conditional/infer, function,
   constructor, tuple, array, object, mapped, indexed-access, query/import,
-  predicate и template-literal types.
+  predicate, and template-literal types.
 
-Parser выполняет recovery через `ErrorExpression`, `ErrorStatement` и
-`ErrorType`; пропущенный токен даёт zero-width span. Ограничения глубины и числа
-диагностик защищают последующие fuzz/corpus проходы.
+The parser performs recovery through `ErrorExpression`, `ErrorStatement`, and
+`ErrorType`; a missing token receives a zero-width span. Limits on depth and
+diagnostic count protect subsequent fuzz and corpus passes.
 
-## Граница совместимости
+## Compatibility boundary
 
-Это широкий синтаксический frontend и binder исполнимого subset, а не полный
-TypeScript type checker. Наличие узла в AST не означает готовую runtime-семантику:
-lowering использует закрытый whitelist, описанный в
-[матрице runtime subset](RUNTIME_SUBSET.md).
+This is a broad syntactic frontend and a binder for an executable subset, not a
+complete TypeScript type checker. The presence of a node in the AST does not mean
+that its runtime semantics are ready: lowering uses the closed whitelist
+described in the [runtime subset matrix](RUNTIME_SUBSET.md).
 
-Пока отдельно не реализованы:
+The following are not yet implemented separately:
 
 - JSX/TSX lexical mode;
-- полный Unicode `ID_Start`/`ID_Continue` table (валидные non-ASCII scalar
-  принимаются permissively);
-- semantic validation, declaration merging и overload compatibility;
-- legacy decorator emit, namespace/enum lowering и module linking;
-- полноценный type checker, статический definite-assignment analysis и live
-  module bindings.
+- a complete Unicode `ID_Start`/`ID_Continue` table (valid non-ASCII scalars are
+  accepted permissively);
+- semantic validation, declaration merging, and overload compatibility;
+- legacy decorator emit, namespace/enum lowering, and module linking;
+- a complete type checker, static definite-assignment analysis, and live module
+  bindings.
 
-## Binder и lowering
+## Binder and lowering
 
-AST сохраняет порядок children и не сворачивает конструкции, важные для
-семантики: logical short-circuit, assignment target, receiver у method call,
-ordered optional-chain segments и единственное вычисление base expression.
-Для исполнимого object slice это означает отдельные `ChildRole::object`/
-`property` и `object`/`index`, ordered object properties/array elements и
-callee, не потерявший member reference до выбора receiver.
+The AST preserves child order and does not collapse constructs that matter to
+semantics: logical short-circuiting, an assignment target, the receiver of a
+method call, ordered optional-chain segments, and a base expression evaluated
+only once. For the executable object slice, this means separate
+`ChildRole::object`/`property` and `object`/`index` roles, ordered object
+properties/array elements, and a callee that retains its member reference until
+the receiver is selected.
 
-Реализованный binder:
+The implemented binder:
 
-1. строит source/function/function-name/block/loop/catch scopes, symbols и
+1. builds source/function/function-name/block/loop/catch scopes, symbols, and
    function-local slots;
-2. связывает каждый scope с owning `NodeId`, записывает `ScopeActivation` и
-   предоставляет side table `node_scopes`/`scope_for()`;
-3. помечает symbol через `BindingInitialization`: builtin, hoisted `var`,
-   uninitialized `let`/`const`/class declaration, parameter, hoisted function,
-   named-function/class self или catch parameter;
-4. поднимает `var` и function declarations, разрешает references и shadowing;
-5. проверяет unknown names, duplicate lexical declarations и запись в `const`;
-6. строит transitive capture descriptors для closures;
-7. помечает lexical initializer classic `for` как per-iteration scope и сохраняет
-   точный список bindings, которые VM должна клонировать до первого test и перед
-   каждым update;
-8. связывает catch parameter в собственном lexical scope и валидирует
-   `break`/`continue` и loop labels, включая jumps из try regions;
-9. записывает `BoundReferenceKind` (`binding`, `property`, `super_constructor`,
-   `super_property`, `new_target`, `unresolved_typeof`) в `node_references`:
-   reference не становится особым runtime `Value`, а compiler не распознаёт
-   semantic operation по spelling `super`/`new.target`;
-10. для object literal не связывает non-computed property name как identifier,
-    но связывает shorthand name и выражение computed key; member/element
-    assignment и update получают property-reference metadata;
-11. помечает каждый `this_expression` owning function через существующую
-    `node_owners` side table. Обычная function создаёт собственный strict-style
-    receiver и не наследует receiver вызывающей функции;
-12. для executable `new_expression` связывает callee как plain expression, затем
-    arguments строго в source order; type arguments остаются type-only. Для
-    `instanceof` связывает left, затем right как обычные expression operands.
-    Binder не угадывает constructability по spelling или symbol kind.
-13. хранит для каждой function независимые `FunctionFlavor` и `ConstructorKind`,
-    structural class owner/method target и runtime `heritage_expression` у
-    `BoundClass`; `super()` разрешён только direct derived constructor,
-    super-property — constructor/method с HomeObject contract, а `new.target` —
-    только frame-owning function/constructor/method, не nested function наследник.
+2. associates each scope with its owning `NodeId`, records `ScopeActivation`,
+   and provides the `node_scopes`/`scope_for()` side table;
+3. marks each symbol through `BindingInitialization` as a built-in, hoisted
+   `var`, uninitialized `let`/`const`/class declaration, parameter, hoisted
+   function, named function/class self, or catch parameter;
+4. hoists `var` and function declarations, resolves references and shadowing;
+5. diagnoses unknown names, duplicate lexical declarations, and stores to
+   `const`;
+6. creates transitive capture descriptors for closures;
+7. marks a lexical initializer in a classic `for` as a per-iteration scope and
+   retains the exact list of bindings that the VM must clone before the first
+   test and before every update;
+8. binds a catch parameter in its own lexical scope and validates
+   `break`/`continue` and loop labels, including jumps out of try regions;
+9. records `BoundReferenceKind` (`binding`, `property`, `super_constructor`,
+   `super_property`, `new_target`, `unresolved_typeof`) in
+   `node_references`: a reference does not become a special runtime `Value`, and
+   the compiler does not recognize a semantic operation from the spelling of
+   `super`/`new.target`;
+10. for an object literal, does not bind a non-computed property name as an
+    identifier, but does bind a shorthand name and a computed-key expression;
+    member/element assignment and update receive property-reference metadata;
+11. marks every `this_expression` with its owning function through the existing
+    `node_owners` side table. An ordinary function creates its own strict-style
+    receiver and does not inherit the receiver of its caller;
+12. for an executable `new_expression`, binds the callee as a plain expression
+    and then arguments strictly in source order; type arguments remain
+    type-only. For `instanceof`, binds left and then right as ordinary expression
+    operands. The binder does not infer constructability from spelling or symbol
+    kind;
+13. stores independent `FunctionFlavor` and `ConstructorKind`, a structural class
+    owner/method target, and a runtime `heritage_expression` for each
+    `BoundClass`. `super()` is valid only in a direct derived constructor, a
+    super property only in a constructor/method with a HomeObject contract, and
+    `new.target` only in a frame-owning function/constructor/method, not in a
+    nested function that inherits neither context.
 
-Static predeclaration `let`/`const` намеренна: чтение до declaration, включая
-`let value = value` и `typeof value`, разрешается на правильный symbol, а не
-становится `unknown_identifier`. Runtime cell этого symbol остаётся
-uninitialized, поэтому checked load создаёт `ReferenceError` с span самого
-reference. `var` имеет другую initialization policy и видит `undefined` с начала
-function/source activation.
+Static predeclaration of `let`/`const` is intentional: a read before the
+declaration, including `let value = value` and `typeof value`, resolves to the
+correct symbol rather than becoming `unknown_identifier`. The runtime cell for
+that symbol remains uninitialized, so a checked load raises `ReferenceError` at
+the reference span. `var` uses a different initialization policy and sees
+`undefined` from function/source activation.
 
-Прямой unresolved identifier под unary `typeof` является отдельной binder
-категорией и не создаёт `unknown_identifier`: `typeof missing` компилируется в
-`"undefined"`. Обычное чтение `missing` остаётся diagnostic, а resolved binding
-в TDZ проходит обычный checked load и создаёт `ReferenceError`. Compiler не
-угадывает этот случай по spelling исходника.
+A direct unresolved identifier under unary `typeof` is a distinct binder category
+and does not produce `unknown_identifier`: `typeof missing` compiles to
+`"undefined"`. An ordinary read of `missing` remains a diagnostic, while a
+resolved binding in the TDZ follows the usual checked load and raises
+`ReferenceError`. The compiler does not guess this case from the source spelling.
 
-Named function expression получает отдельный `function_name` scope между
-lexical parent и parameter/function scope. Immutable self-name доступно defaults
-и body, не попадает во внешний scope, а parameter с тем же именем может его
-shadow-ить. Catch parameter аналогично не виден в `finally`; catch body является
-дочерним block scope и может захватывать parameter обычной closure.
+A named function expression receives a separate `function_name` scope between its
+lexical parent and parameter/function scope. Its immutable self-name is available
+to defaults and the body, does not enter the outer scope, and can be shadowed by a
+parameter with the same name. Similarly, a catch parameter is not visible in
+`finally`; the catch body is a child block scope and can capture the parameter in
+an ordinary closure.
 
-Lowering не клонирует immutable arena: он строит side table disposition для
-каждого reachable node. Runtime nodes помечаются executable, interfaces/type
-aliases/annotations — erased, assertions — identity, а синтаксис вне текущего
-subset — unsupported с точным span. Bytecode compiler принимает только такой
-проверенный view.
+Lowering does not clone the immutable arena. It builds a side table describing
+the disposition of each reachable node. Runtime nodes are marked executable,
+interfaces/type aliases/annotations are erased, assertions are identity
+operations, and syntax outside the current subset is unsupported with an exact
+span. The bytecode compiler accepts only this verified view.
 
-Executable whitelist включает anonymous/named function expressions, ordinary
-class declarations и anonymous/named class expressions с optional `extends`,
-`super(...)`, super-property read/call/write/update, `new.target`, `new`
-(с/без parentheses и с erased type arguments), `instanceof`,
+The executable whitelist includes anonymous/named function expressions, ordinary
+class declarations and anonymous/named class expressions with optional
+`extends`, `super(...)`, super-property read/call/write/update, `new.target`,
+`new` (with or without parentheses and with erased type arguments), `instanceof`,
 `try/catch`, `try/finally`, `try/catch/finally`, object/array literals,
 identifier/string/numeric/computed object keys, shorthand properties,
-member/element read/write/update, receiver calls и `this`, в том числе `catch {}`
-без parameter. Array `omitted_expression` сохраняется как hole. Catch type
-annotation стирается. Destructuring catch parameter пока не входит в runtime
-subset: lowering выдаёт одну diagnostic на span pattern и помечает pattern/body
-subtree unsupported, не создавая каскад diagnostics из body.
+member/element read/write/update, receiver calls, and `this`, including
+`catch {}` without a parameter. An array `omitted_expression` is preserved as a
+hole. A catch type annotation is erased. A destructuring catch parameter is not
+yet in the runtime subset: lowering emits one diagnostic at the pattern span and
+marks the pattern/body subtree unsupported without creating cascading diagnostics
+from the body.
 
-Binder predeclares class declaration как mutable lexical TDZ binding и до binding
-heritage создаёт отдельный immutable class-name scope. Поэтому
-`class Self extends Self {}` разрешает heritage reference на inner cell, а runtime
-получает TDZ `ReferenceError`, не outer binding. Heritage call/member expression
-связывается ровно один раз внутри этого scope и может capture outer variables.
-Generic heritage представлен ordinary runtime expression либо identity
-`instantiation_expression`; его `type_argument` children не bind-ятся и erased.
-`implements` всегда type-only.
+The binder predeclares a class declaration as a mutable lexical TDZ binding and,
+before binding heritage, creates a separate immutable class-name scope.
+Consequently, `class Self extends Self {}` resolves its heritage reference to the
+inner cell and the runtime receives a TDZ `ReferenceError`, not the outer
+binding. A heritage call/member expression is bound exactly once inside this
+scope and can capture outer variables. Generic heritage is represented as an
+ordinary runtime expression or an identity `instantiation_expression`; its
+`type_argument` children are not bound and are erased. `implements` is always
+type-only.
 
-Constructor и methods — `BoundFunction` с explicit `FunctionFlavor` и независимым
-`ConstructorKind`: ordinary function/base class — `base`, class с `extends` —
-`derived`, method/script — `none`. Static/non-static ownership хранится
-структурно, а non-computed method name не является lexical reference. Named class
-expression получает только private inner class binding; outer declaration binding
-и inner self-binding намеренно различны. Constructor/method closures захватывают
-outer cells и class self, поэтому class в fresh block/iteration environment
-получает свежий constructor/prototype/method graph.
+Constructors and methods are `BoundFunction` values with explicit
+`FunctionFlavor` and independent `ConstructorKind`: an ordinary function/base
+class is `base`, a class with `extends` is `derived`, and a method/script is
+`none`. Static/non-static ownership is stored structurally, and a non-computed
+method name is not a lexical reference. A named class expression has only a
+private inner class binding; an outer declaration binding and the inner
+self-binding are intentionally distinct. Constructor/method closures capture
+outer cells and the class self, so a class in a fresh block/iteration environment
+receives a fresh constructor/prototype/method graph.
 
-Lowering исполняет inheritance через semantic class/super/new-target primitives,
-не через class-to-function textual rewrite и не через synthetic AST. Type
-parameters class/method, parameter/return annotations, heritage type arguments и
-`implements` erased. Explicit/default base и derived constructors,
-instance/static ordinary methods, `super(...)`, super member/element references и
-`new.target` остаются executable. Default constructor передаётся compiler как
-explicit synthetic metadata; derived forwarding не добавляет rest/spread syntax.
+Lowering implements inheritance through semantic class/super/new-target
+primitives, not through a class-to-function textual rewrite or a synthetic AST.
+Class/method type parameters, parameter/return annotations, heritage type
+arguments, and `implements` are erased. Explicit/default base and derived
+constructors, instance/static ordinary methods, `super(...)`, super
+member/element references, and `new.target` remain executable. The default
+constructor is passed to the compiler as explicit synthetic metadata; derived
+forwarding does not introduce rest/spread syntax.
 
-Executable class evaluation сохраняет structural order: activate inner cell,
-оставить его в TDZ, вычислить heritage, создать base/derived constructor graph,
-установить methods в source order, initialize inner cell и только затем initialize
-outer declaration binding либо вернуть class-expression value. Ни failed heritage,
-ни allocation/method fault не публикуют partial class identity.
+Executable class evaluation preserves the structural order: activate the inner
+cell, leave it in the TDZ, evaluate heritage, create the base/derived
+constructor graph, install methods in source order, initialize the inner cell,
+then initialize the outer declaration binding or return the class-expression
+value. Neither failed heritage nor an allocation/method failure publishes a
+partial class identity.
 
-`super_constructor` metadata находится на outer call expression,
-`super_property` — на outer member/element expression, `new_target` — на exact
-meta-property node. Nested ordinary function создаёт новый ownership context и не
-получает lexical super/newTarget. Unsupported heritage form или invalid super use
-даёт одну stable diagnostic на exact outermost span; binder не обходит его runtime
-subtree и не создаёт cascade diagnostics. Field, parameter property, accessor,
-private/computed name, decorator, static block, async/generator/abstract/declare/
-export element и unsupported parameter pattern используют ту же opaque recovery.
-Второй constructor и static non-computed `prototype` method диагностируются
-стабильно. Object-literal method syntax остаётся unsupported и не является
-альтернативным class lowering.
+`super_constructor` metadata resides on the outer call expression,
+`super_property` on the outer member/element expression, and `new_target` on the
+exact meta-property node. A nested ordinary function creates a new ownership
+context and receives no lexical super/newTarget. An unsupported heritage form or
+invalid super use produces one stable diagnostic at the exact outermost span; the
+binder does not traverse its runtime subtree and does not create cascading
+diagnostics. A field, parameter property, accessor, private/computed name,
+decorator, static block, async/generator/abstract/declare/export element, or
+unsupported parameter pattern uses the same opaque recovery. A second
+constructor and a static non-computed `prototype` method are diagnosed
+consistently. Object-literal method syntax remains unsupported and is not an
+alternative class-lowering form.
 
-Object/array spread и iterator semantics, object methods, getters, setters,
-shorthand default initializer, private/malformed member names и неподдерживаемые
-property keys останавливаются на outermost unsupported construct. Для каждого
-такого узла lowering выдаёт одну стабильную diagnostic с точным `SourceSpan`, не
-запуская каскад binding errors из его тела. Function-valued property остаётся
-поддерживаемой заменой method syntax.
-Colon-form non-computed `{ __proto__: value }` и `{ "__proto__": value }`
-синтаксически являются legacy prototype setter и поэтому получают одну такую
-diagnostic на span property; binder не связывает их initializer и не создаёт
-каскад. Computed `{ ["__proto__"]: value }` и shorthand `{ __proto__ }` не имеют
-этой специальной формы: это поддерживаемые ordinary own keys, причём shorthand
-по-прежнему требует разрешимого binding `__proto__`.
-Hoisted block-level function declaration с capture из reactivated
-block/loop/catch scope также получает одну diagnostic на span declaration: это
-не позволяет stale pre-activation cell попасть в bytecode.
+Object/array spread and iterator semantics, object methods, getters, setters,
+shorthand default initializers, private/malformed member names, and unsupported
+property keys stop at the outermost unsupported construct. For every such node,
+lowering produces one stable diagnostic with the exact `SourceSpan` without
+starting cascaded binding errors from its body. A function-valued property remains
+the supported alternative to method syntax. The colon-form non-computed
+`{ __proto__: value }` and `{ "__proto__": value }` are syntactically legacy
+prototype setters and therefore receive one diagnostic at the property span; the
+binder does not bind their initializer and does not create a cascade. Computed
+`{ ["__proto__"]: value }` and shorthand `{ __proto__ }` do not have that special
+form: they are supported ordinary own keys, though shorthand still requires a
+resolvable `__proto__` binding. A hoisted block-level function declaration that
+captures a reactivated block/loop/catch scope likewise receives one diagnostic at
+the declaration span; this keeps a stale pre-activation cell out of bytecode.
 
-Type assertions, `as`, `satisfies` и non-null не преобразуют runtime value.
-Lowering удаляет wrapper при выпуске bytecode; будущий checker/optimizer сможет
-дополнительно использовать type evidence, не меняя runtime значение.
+Type assertions, `as`, `satisfies`, and non-null assertions do not transform the
+runtime value. Lowering removes the wrapper when emitting bytecode; a future
+checker/optimizer can use the type evidence further without changing the runtime
+value.
 
-Async/generator syntax пока остаётся только parser coverage. Следующий runtime
-slice сначала добавит heap-backed Promise records, FIFO job queue и explicit
-continuation handles; лишь после этого frontend сможет сделать async function и
-`await` executable без приблизительного lowering.
+Async/generator syntax currently remains parser-only coverage. The next runtime
+slice first adds heap-backed Promise records, a FIFO job queue, and explicit
+continuation handles; only then can the frontend make async functions and
+`await` executable without approximate lowering.

@@ -1,18 +1,18 @@
-# TSVM: технический проект прямого TypeScript runtime
+# TSVM: Technical Design for a Direct TypeScript Runtime
 
-Статус: Draft 0.2; portable vertical slice реализован  
-Дата: 2026-07-11  
-Начальная платформа: Windows x64  
-Текущая низкоуровневая основа: `tsc_machine`
+Status: Draft 0.2; the portable vertical slice is implemented<br>
+Date: 2026-07-11<br>
+Initial platform: Windows x64<br>
+Current low-level foundation: `tsc_machine`
 
-## 1. Назначение
+## 1. Purpose
 
-TSVM — runtime для прямого исполнения TypeScript без генерации и последующего
-исполнения JavaScript. Исходный `.ts`-код разбирается собственным frontend,
-преобразуется во внутренний bytecode/IR и исполняется интерпретатором либо
-компилируется JIT непосредственно в машинный код.
+TSVM is a runtime for direct TypeScript execution without generating and then
+executing JavaScript. Source `.ts` code is parsed by its own frontend, transformed
+into internal bytecode/IR, and interpreted or JIT-compiled directly to machine
+code.
 
-Целевая схема:
+Target architecture:
 
 ~~~text
 .ts source
@@ -40,144 +40,142 @@ interpreter             baseline JIT
        Windows x64 machine code
 ~~~
 
-Промежуточного `.js`, JavaScript bytecode или внешнего JavaScript-движка в
-runtime pipeline нет. Совпадающая с ECMAScript семантика реализуется напрямую
-операциями bytecode и runtime helpers.
+There is no intermediate `.js`, JavaScript bytecode, or external JavaScript
+engine in the runtime pipeline. ECMAScript-compatible semantics are implemented
+directly by bytecode operations and runtime helpers.
 
-Основной принцип производительности:
+Core performance principle:
 
-> Динамические возможности всегда корректны, но платят полную цену только
-> реально динамические пути. Стабильные типы и формы объектов специализируются
-> JIT-компилятором и выполняются как unboxed машинные операции.
+> Dynamic capabilities are always correct, but only genuinely dynamic paths pay
+> the full cost. Stable types and object shapes are specialized by the JIT and
+> run as unboxed machine operations.
 
-## 2. Цели
+## 2. Goals
 
-Проект должен:
+The project must:
 
-- исполнять TypeScript напрямую, сохраняя `any`, type assertions и динамические
-  объекты;
-- обеспечивать точную runtime-семантику `number`, строк, объектов, массивов,
-  функций, исключений и модулей;
-- быстро запускать холодный код через bytecode interpreter;
-- специализировать горячий `any` по наблюдаемым типам без изменения результата;
-- поддерживать deoptimization при нарушении предположений JIT;
-- поддерживать `async`/`await`, Promise-compatible microtasks и неблокирующий I/O;
-- использовать несколько CPU-ядер через isolates/actors и общий scheduler;
-- предоставлять явно ограниченную shared memory с атомарными операциями;
-- сохранять W^X: страницы кода никогда не должны одновременно быть writable и
-  executable;
-- предоставлять embedding API для C++ и диагностические привязки к исходному
-  TypeScript;
-- начинать с Windows x64, не связывая frontend и runtime с конкретным backend.
+- execute TypeScript directly while preserving `any`, type assertions, and
+  dynamic objects;
+- provide accurate runtime semantics for `number`, strings, objects, arrays,
+  functions, exceptions, and modules;
+- start cold code quickly through a bytecode interpreter;
+- specialize hot `any` by observed types without changing results;
+- support deoptimization when JIT assumptions are violated;
+- support `async`/`await`, Promise-compatible microtasks, and non-blocking I/O;
+- use several CPU cores through isolates/actors and a shared scheduler;
+- provide explicitly bounded shared memory with atomic operations;
+- preserve W^X: code pages must never be writable and executable at the same
+  time;
+- provide a C++ embedding API and diagnostic mappings to TypeScript source;
+- begin with Windows x64 without coupling the frontend and runtime to one
+  backend.
 
-## 3. Не-цели первой версии
+## 3. Non-goals of the first version
 
-В первую production-версию не входят:
+The first production version does not include:
 
-- исполнение JavaScript source как отдельного входного формата;
-- общий изменяемый object heap между несколькими isolates;
-- JIT-компиляция во время разбора исходника;
-- нативный persistent code cache с абсолютными адресами;
-- ARM64 и другие ОС до стабилизации backend ABI;
-- совместный проход C++ exceptions через JIT frames;
-- sandbox для недоверенного кода в одном процессе;
-- гарантированная статическая скорость для любого мегаморфного `any`.
+- executing JavaScript source as a separate input format;
+- a shared mutable object heap across multiple isolates;
+- JIT compilation during source parsing;
+- a native persistent code cache containing absolute addresses;
+- ARM64 and other operating systems before the backend ABI is stable;
+- C++ exceptions crossing JIT frames;
+- a sandbox for untrusted code in a single process;
+- guaranteed static speed for every megamorphic `any`.
 
-`eval`, `with`, `Proxy`, legacy decorators, namespaces и редкие исторические
-конструкции TypeScript должны иметь отдельные compatibility decisions. Их
-наличие не должно блокировать вертикальный срез ядра.
+`eval`, `with`, `Proxy`, legacy decorators, namespaces, and rare historical
+TypeScript constructs require separate compatibility decisions. Their presence
+must not block the kernel vertical slice.
 
-## 4. Семантический контракт
+## 4. Semantic contract
 
-### 4.1 Прямой TypeScript, а не транспиляция
+### 4.1 Direct TypeScript rather than transpilation
 
-Frontend обязан разбирать синтаксис TypeScript и сразу выполнять semantic
-lowering. Конструкции, существующие только во время компиляции, не создают
-runtime-объектов:
+The frontend must parse TypeScript syntax and immediately apply semantic lowering.
+Constructs that exist only at compile time do not create runtime objects:
 
-- interfaces и type aliases;
+- interfaces and type aliases;
 - generic constraints;
-- `keyof`, conditional и mapped types;
+- `keyof`, conditional, and mapped types;
 - type annotations;
 - type assertions.
 
-Конструкции с runtime-эффектом — классы, enums, parameter properties,
-decorators выбранного стандарта, async functions и modules — lowering-уются во
-внутренние операции TSVM, а не в JavaScript source.
+Constructs with runtime effects—classes, enums, parameter properties, decorators
+from the selected standard, async functions, and modules—are lowered into
+internal TSVM operations, not JavaScript source.
 
-Официальные инструменты TypeScript и существующий JavaScript runtime могут
-использоваться как oracle в differential tests, но не являются runtime
-зависимостями TSVM.
+Official TypeScript tools and an existing JavaScript runtime may serve as an
+oracle in differential tests, but they are not runtime dependencies of TSVM.
 
-### 4.2 Доверие к типам
+### 4.2 Trust in types
 
-TypeScript type checker полезен для ранней специализации, но его вывод нельзя
-безусловно считать runtime-гарантией на границах `any`, FFI, десериализации,
-dynamic import и type assertion.
+The TypeScript type checker is useful for early specialization, but its result
+cannot be treated unconditionally as a runtime guarantee at the `any`, FFI,
+deserialization, dynamic-import, or type-assertion boundaries.
 
-Каждый факт о типе имеет один из трёх уровней:
+Each type fact has one of three levels:
 
-| Уровень | Источник | Использование |
+| Level | Source | Use |
 |---|---|---|
-| Proven | локальный data flow без динамической границы | машинная операция без guard |
-| Guarded | annotation или межпроцедурное предположение | специализация с runtime guard |
-| Observed | feedback конкретного call/property site | версия JIT с guard и deopt |
+| Proven | local data flow without a dynamic boundary | machine operation without a guard |
+| Guarded | annotation or interprocedural assumption | specialization with a runtime guard |
+| Observed | feedback from a specific call/property site | JIT version with guard and deopt |
 
-Type assertion не выполняет преобразование значения. Например, `value as
-number` не равнозначно `Number(value)`. Оптимизатор может использовать assertion
-только как Guarded evidence.
+A type assertion does not convert a value. For example, `value as number` is not
+equivalent to `Number(value)`. The optimizer may use an assertion only as Guarded
+evidence.
 
 ### 4.3 `any`
 
-`any` означает отсутствие статического ограничения, а не отдельный runtime
-тип. Значение `any` хранится в обычном `Value` и может содержать primitive,
-heap reference или callable.
+`any` means the absence of a static constraint, not a separate runtime type. An
+`any` value is held in an ordinary `Value` and can contain a primitive, heap
+reference, or callable.
 
-Операция над `any` должна иметь:
+An operation on `any` must have:
 
-1. универсальную семантическую реализацию;
-2. один или несколько специализированных fast paths;
-3. guards предположений;
-4. путь восстановления через generic stub либо deoptimization.
+1. a universal semantic implementation;
+2. one or more specialized fast paths;
+3. assumption guards;
+4. a recovery path through a generic stub or deoptimization.
 
-Нельзя удалять проверку только потому, что source annotation содержит
-конкретный тип, если значение могло пройти через динамическую границу.
+A check must not be removed merely because the source annotation names a
+concrete type if the value could have crossed a dynamic boundary.
 
-### 4.4 Числа и преобразования
+### 4.4 Numbers and conversions
 
-`number` имеет семантику IEEE-754 binary64, включая `NaN`, `Infinity`, `-0` и
-правила округления. Внутренний `Int32` является оптимизацией представления, а не
-новым видимым типом.
+`number` has IEEE-754 binary64 semantics, including `NaN`, `Infinity`, `-0`, and
+rounding rules. Internal `Int32` is a representation optimization, not a new
+observable type.
 
-Для `+` должны различаться как минимум:
+At minimum, `+` must distinguish:
 
-- Int32 + Int32 с проверкой overflow;
+- Int32 + Int32 with an overflow check;
 - Number + Number;
-- String concatenation после ToPrimitive;
+- string concatenation after ToPrimitive;
 - BigInt + BigInt;
-- смешение BigInt и Number с исключением;
-- полный generic path с пользовательскими conversion hooks.
+- mixed BigInt and Number with an exception;
+- a complete generic path with custom conversion hooks.
 
-`===`, `==`, `Object.is` и relational comparison являются разными bytecode
-операциями или разными runtime helpers.
+`===`, `==`, `Object.is`, and relational comparison are different bytecode
+operations or different runtime helpers.
 
-## 5. Компоненты системы
+## 5. System components
 
-| Компонент | Ответственность |
+| Component | Responsibility |
 |---|---|
-| Frontend | source text, parser, binder, lowering, diagnostics; checker развивается отдельно |
-| Module loader | граф модулей, live bindings, dynamic import, cache |
-| Bytecode compiler | register allocation bytecode-регистров, constants, handlers |
-| Interpreter | холодное исполнение, profiling, точка fallback/deopt |
+| Frontend | source text, parser, binder, lowering, diagnostics; the checker evolves separately |
+| Module loader | module graph, live bindings, dynamic import, cache |
+| Bytecode compiler | register-bytecode allocation, constants, handlers |
+| Interpreter | cold execution, profiling, fallback/deopt point |
 | Runtime | Value semantics, objects, strings, calls, exceptions, built-ins |
 | Heap/GC | allocation, roots, barriers, collection, weak references |
-| Baseline JIT | быстрый bytecode-to-x64 lowering |
+| Baseline JIT | fast bytecode-to-x64 lowering |
 | Optimizing JIT | SSA, specialization, inlining, guards, OSR, deopt |
 | Code heap | W^X publication, metadata, reclamation, entry cells |
 | Scheduler | isolates, tasks, microtasks, timers, I/O completion |
 | Host layer | filesystem/network capabilities, IOCP, embedding API |
 
-Предлагаемое разбиение исходников:
+Proposed source layout:
 
 ~~~text
 include/tsc/
@@ -205,44 +203,48 @@ src/
 
 ### 6.1 Pipeline
 
-Frontend выполняет:
+The frontend performs:
 
-1. UTF source decoding и сохранение byte/line offsets.
-2. Lexing и parsing с error recovery.
-3. Построение immutable syntax tree.
-4. Binding lexical scopes, symbols, slots, captures и labels.
-5. Semantic lowering TypeScript-конструкций по executable whitelist.
-6. Опциональный полный type checking и формирование TypeEvidence в будущей итерации.
-7. Построение control flow непосредственно при выпуске bytecode.
-8. Выпуск verified register bytecode и source metadata.
+1. UTF source decoding and retention of byte/line offsets.
+2. Lexing and parsing with error recovery.
+3. Construction of an immutable syntax tree.
+4. Binding of lexical scopes, symbols, slots, captures, and labels.
+5. Semantic lowering of TypeScript constructs through an executable whitelist.
+6. Optional complete type checking and generation of TypeEvidence in a future
+   iteration.
+7. Construction of control flow directly during bytecode emission.
+8. Emission of verified register bytecode and source metadata.
 
-Parser, binder, lowering и checker не должны зависеть от x64 или GC. Syntax tree может
-освобождаться после получения bytecode и диагностической информации.
+The parser, binder, lowering, and checker must not depend on x64 or GC. The
+syntax tree can be released after bytecode and diagnostic information are
+produced.
 
-В реализованном portable binder static scope descriptor имеет owning `NodeId` и
-`ScopeActivation` (`frame_entry`, `block_entry`, `loop_entry`, `catch_entry`).
-`BindingInitialization` различает `var`/`let`/`const`, parameters, hoisted
-functions, named-function self и catch parameters. `let`/`const` объявляются до
-обхода references, но runtime cell остаётся uninitialized: это позволяет
-правильно связать `let x = x` и `typeof x`, оставляя TDZ проверкой runtime.
+In the implemented portable binder, a static scope descriptor has an owning
+`NodeId` and `ScopeActivation` (`frame_entry`, `block_entry`, `loop_entry`,
+`catch_entry`). `BindingInitialization` distinguishes `var`/`let`/`const`,
+parameters, hoisted functions, named-function self, and catch parameters.
+`let`/`const` are declared before reference traversal, but their runtime cell
+remains uninitialized. This correctly binds `let x = x` and `typeof x` while
+leaving the TDZ as a runtime check.
 
-Classic `for` scope хранит точный список per-iteration symbols. Named function
-expression вставляет private function-name scope между lexical parent и
-parameter scope; catch parameter получает отдельный catch scope. Эти metadata
-не являются x64 ABI и одинаково используются portable bytecode compiler и
-interpreter.
+A classic `for` scope retains the precise list of per-iteration symbols. A named
+function expression inserts a private function-name scope between the lexical
+parent and parameter scope; a catch parameter receives its own catch scope. This
+metadata is not an x64 ABI and is used identically by the portable bytecode
+compiler and interpreter.
+
 
 ### 6.2 Module semantics
 
-Модуль имеет стабильный `ModuleId` и проходит состояния:
+A module has a stable `ModuleId` and passes through these states:
 
 `Parsed -> Linked -> Instantiated -> Evaluating -> Evaluated/Failed`.
 
-Live bindings представлены ячейками, а не копиями значений. Cyclic imports
-разрешаются на этапе linking. Top-level await переводит evaluation модуля в
-асинхронное состояние.
+Live bindings are represented by cells rather than copies of values. Cyclic
+imports are resolved during linking. Top-level await turns module evaluation into
+an asynchronous state.
 
-Первый cache должен хранить platform-independent bytecode:
+The first cache must store platform-independent bytecode:
 
 ~~~text
 cache key =
@@ -253,93 +255,89 @@ cache key =
   + semantic feature flags
 ~~~
 
-Нативный код первоначально не персистится.
-Persistent bytecode image хранит сериализуемые literal descriptors, а не
-процессные HeapRefs. При instantiation модуля они превращаются в per-isolate
-traced constant values.
+Native code is not persisted initially. A persistent bytecode image stores
+serializable literal descriptors rather than process-local HeapRefs. During module
+instantiation, those descriptors become per-isolate traced constant values.
 
-### 6.3 Закрытый и открытый мир
+### 6.3 Closed and open worlds
 
-Для локальной функции без dynamic import и FFI checker может доказать типы
-аргументов по всем call sites. Экспортируемые функции, virtual calls и значения,
-прошедшие через `any`, считаются открытой границей и требуют entry guards.
+For a local function without dynamic import or FFI, the checker can prove argument
+types at every call site. Exported functions, virtual calls, and values that have
+passed through `any` are considered an open boundary and require entry guards.
 
-Изменение module graph или host binding инвалидирует зависимый optimized code
-через dependency tokens.
+A change to the module graph or a host binding invalidates dependent optimized
+code through dependency tokens.
 
 ## 7. Runtime Value
 
-### 7.1 Представление
+### 7.1 Representation
 
-Portable vertical slice использует явный `std::variant`: отдельные tags для
-`undefined` и `null`, `bool`, IEEE-754 `double`, owned UTF-8/WTF-8 string,
-и `ObjectHandle` для ordinary object/array/function. Handle имеет
-платформенно-независимую форму
-`{heap_id, index, kind}` и не содержит C++ pointer. Это переносимое представление
-не является 64-bit runtime ABI и не просачивается в bytecode: constant pool
-содержит только descriptors `number|string`, в том числе static property keys.
-Truthiness, nullish checks, primitive conversions и equality централизованы в
-`tsc_runtime`.
+The portable vertical slice uses an explicit `std::variant`: separate tags for
+`undefined` and `null`, `bool`, IEEE-754 `double`, an owned UTF-8/WTF-8 string,
+and `ObjectHandle` for an ordinary object/array/function. The handle has the
+platform-independent form `{heap_id, index, kind}` and contains no C++ pointer.
+This portable representation is not a 64-bit runtime ABI and does not leak into
+bytecode: the constant pool contains only `number|string` descriptors, including
+static property keys. Truthiness, nullish checks, primitive conversions, and
+equality are centralized in `tsc_runtime`.
 
-Строка хранит исходное UTF-8/WTF-8 spelling, но observable equality, relational
-порядок и hash для own-property index работают по декодированной
-последовательности UTF-16 code units. Поэтому UTF-8 astral scalar и WTF-8
-surrogate-pair spelling равны и попадают в один hash bucket; lone surrogate
-сохраняется как самостоятельный code unit.
+A string retains its original UTF-8/WTF-8 spelling, but observable equality,
+relational ordering, and own-property-index hashing use the decoded UTF-16-code-
+unit sequence. Thus a UTF-8 astral scalar and WTF-8 surrogate-pair spelling are
+equal and map to one hash bucket; a lone surrogate remains an independent code
+unit.
 
-Heap storage хранит stripped Values без strong lifetime anchor. Для
-object/array/function Value anchor добавляется только к result/uncaught value,
-вышедшему из execution, и удерживает arena целиком;
-поэтому internal object-to-object edges не создают `shared_ptr` cycles. Следующее
-описание после portable arena фиксирует целевую оптимизированную форму с shapes и
-tracing GC.
+Heap storage contains stripped values without a strong lifetime anchor. For an
+object/array/function value, an anchor is added only to a result or uncaught value
+that escapes execution and retains the whole arena. Therefore internal
+object-to-object links do not create `shared_ptr` cycles. The description after
+the portable arena fixes the target optimized form with shapes and tracing GC.
 
-Opaque `CallableRef` существует только как internal slot function heap entry и
-никогда не является `Value` либо второй identity. Object/array/function truthy;
-`typeof` object/array возвращает `"object"`, `typeof function` — `"function"`;
-equality reference values сравнивает единый identity handle. General
-`ToPrimitive` намеренно отсутствует:
-interpreter проверяет `requires_object_to_primitive` и создаёт catchable
-`TypeError` для arithmetic, concatenation, relational/loose comparison boundary.
-`to_string` объекта не выдаёт C++ address или host spelling.
+An opaque `CallableRef` exists only as an internal slot of a function heap entry
+and never becomes a `Value` or a second identity. Objects, arrays, and functions
+are truthy; `typeof` object/array returns `"object"` and `typeof` function
+returns `"function"`; equality of reference values compares the one identity
+handle. General `ToPrimitive` is deliberately absent: the interpreter checks
+`requires_object_to_primitive` and raises a catchable `TypeError` at arithmetic,
+concatenation, and relational/loose-comparison boundaries. An object's
+`to_string` does not expose a C++ address or host spelling.
 
-На Windows x64 базовый `Value` занимает 64 бита. Рекомендуемое начальное
-представление — NaN-boxing с канонизацией NaN:
+On Windows x64, the base `Value` occupies 64 bits. The recommended initial
+representation is NaN-boxing with NaN canonicalization:
 
-- обычные незарезервированные bit patterns представляют binary64;
-- зарезервированное quiet-NaN пространство содержит tag и payload;
-- Int32 хранится inline;
-- undefined, null и boolean используют immediate tags;
-- heap values используют проверяемый HeapRef;
-- BigInt, Symbol и сложные строки являются heap objects.
+- ordinary unreserved bit patterns represent binary64;
+- reserved quiet-NaN space contains a tag and payload;
+- Int32 is stored inline;
+- undefined, null, and boolean use immediate tags;
+- heap values use a checked HeapRef;
+- BigInt, Symbol, and complex strings are heap objects.
 
-Точное распределение битов является внутренним ABI и фиксируется отдельным
-`value_layout.hpp` с compile-time tests.
+The exact bit allocation is an internal ABI and is fixed in a separate
+`value_layout.hpp` with compile-time tests.
 
-HeapRef нельзя строить усечением произвольного C++ pointer. Допустимы два
-безопасных варианта:
+A HeapRef must not be constructed by truncating an arbitrary C++ pointer. Two
+safe options are allowed:
 
-- зарезервированный heap cage и compressed offset;
-- доказанно помещающийся canonical pointer с runtime validation.
+- a reserved heap cage and compressed offset;
+- a canonical pointer that is proven to fit and is runtime-validated.
 
-До выбора стабильного layout debug build должен иметь альтернативный
-расширенный tagged representation, используемый для cross-check.
+Until a stable layout is selected, the debug build must include an alternative
+extended tagged representation for cross-checking.
 
-### 7.2 Инварианты
+### 7.2 Invariants
 
-- Любой `Value` имеет ровно одну валидную интерпретацию.
-- Все NaN, выходящие из floating-point операций, канонизируются перед boxing.
-- `-0` всегда хранится как binary64 и никогда не сворачивается в inline Int32
-  zero.
-- Unboxed references в JIT registers и stack slots описываются stack map.
-- C++ host code удерживает heap values только через `Handle` или
-  `PersistentHandle`.
-- Необработанный pointer не переживает safepoint.
-- Представление не наблюдается пользовательским TypeScript-кодом.
+- Every `Value` has exactly one valid interpretation.
+- Every NaN produced by floating-point operations is canonicalized before boxing.
+- `-0` is always stored as binary64 and is never folded into inline Int32 zero.
+- Unboxed references in JIT registers and stack slots are described by a stack
+  map.
+- C++ host code holds heap values only through `Handle` or `PersistentHandle`.
+- An unmanaged pointer does not survive a safepoint.
+- The representation is not observable by user TypeScript code.
 
-### 7.3 Основные структуры
+### 7.3 Core structures
 
-Упрощённо:
+Simplified:
 
 ~~~cpp
 using RawValue = std::uint64_t;
@@ -360,218 +358,228 @@ struct HandleScope {
 };
 ~~~
 
-Layout hot objects должен проверяться `static_assert` и benchmark-ами cache
-locality.
+The layout of hot objects must be checked with `static_assert` and cache-locality
+benchmarks.
 
-## 8. Objects, shapes, arrays и strings
+## 8. Objects, shapes, arrays, and strings
 
 ### 8.1 Portable arena
 
-Реализованный interpreter создаёт отдельный `Heap` на execution. Arena не
-переиспользует slots, поэтому `ObjectHandle {heap_id,index,kind}` стабилен. Один
-allocation unit соответствует object header, named property, array slot или hole;
-limit настраивается через `InterpreterOptions`. Heap helpers возвращают status,
-а не допускают partial mutation при превышении limit.
+The implemented interpreter creates a separate `Heap` for each execution. The
+arena does not reuse slots, so `ObjectHandle {heap_id,index,kind}` is stable. One
+allocation unit corresponds to an object header, named property, array slot, or
+hole; the limit is configured through `InterpreterOptions`. Heap helpers return a
+status rather than permitting partial mutation when the limit is exceeded.
 
-Три intrinsic roots создаются в отдельном fixed bootstrap reserve и не входят в
-main allocation quota: `%Object.prototype%` имеет null `[[Prototype]]`, а
-`%Array.prototype%` и `%Function.prototype%` указывают на Object prototype.
-Каждая ordinary heap entry имеет `kind`, nullable handle-only `[[Prototype]]`,
-named property table, array elements либо opaque callable slot. Error objects
-также наследуют Object prototype. Traversal обнаруживает cycles и ограничен
-`InterpreterOptions::maximum_prototype_depth`.
+Three intrinsic roots are created in a separate fixed bootstrap reserve and do
+not count toward the main allocation quota: `%Object.prototype%` has a null
+`[[Prototype]]`, and `%Array.prototype%` and `%Function.prototype%` point to
+the Object prototype. Every ordinary heap entry has a `kind`, nullable
+handle-only `[[Prototype]]`, a named-property table, array elements, or an opaque
+callable slot. Error objects also inherit the Object prototype. Traversal detects
+cycles and is bounded by `InterpreterOptions::maximum_prototype_depth`.
 
-Ordinary object использует insertion-ordered vector own properties и hash-index
-key -> slot. Duplicate key
-заменяет value существующей записи после left-to-right evaluation. Array хранит
-`vector<optional<Value>>`: `nullopt` — hole, engaged `undefined` — записанный
-element. Named properties находятся отдельно; `length` синтезируется из vector и
-read-only. Exact canonical decimal indices `0..2^32-2` разделяют elements и named
-properties.
+An ordinary object uses an insertion-ordered vector of own properties and a
+key-to-slot hash index. A duplicate key replaces an existing value after
+left-to-right evaluation. An array stores `vector<optional<Value>>`: `nullopt` is
+a hole and an engaged `undefined` is a stored element. Named properties are
+separate; `length` is synthesized from the vector and read-only. Exact canonical
+decimal indices `0..2^32-2` distinguish elements from named properties.
 
-Returned object/array/function предоставляет embedding own-only inspection и
-передаёт свой anchor nested values. Language property Get выполняет own lookup,
-затем bounded prototype traversal. `DefineOwnDataProperty` служит literal/class
-initialization; ordinary `Set` обновляет writable own data property, отвергает
-non-writable own/inherited data property и создаёт own property receiver-а при
-inherited writable data property. `length` array остаётся read-only. Descriptors,
-accessors, arbitrary prototype mutation и builtins здесь не моделируются.
-Отдельный bounded emergency reserve создаёт Error object даже после исчерпания
-основного allocation budget.
+A returned object/array/function provides own-only inspection to the embedding and
+passes its anchor to nested values. Language property Get performs own lookup,
+then bounded prototype traversal. `DefineOwnDataProperty` is used for
+literal/class initialization; ordinary `Set` updates a writable own data property,
+rejects a non-writable own/inherited data property, and creates an own property
+on the receiver for an inherited writable data property. Array `length` remains
+read-only. Descriptors, accessors, arbitrary prototype mutation, and built-ins
+are not modeled here. A separate bounded emergency reserve creates an Error
+object even after the primary allocation budget is exhausted.
 
-Function entry strongly владеет opaque callable payload. Captured `Cell`, named
-self-binding, properties и prototype/constructor cycles содержат только handles,
-поэтому граф `Heap -> callable -> Cell -> handle` не имеет `shared_ptr` back-edge.
-Weak registry и ручной cleanup captures отсутствуют. Escaped
-object/array/function удерживает arena anchor; tracing collection отдельных
-недостижимых slots в Stage 1 отсутствует.
+A function entry strongly owns its opaque callable payload. Captured `Cell`
+objects, named self-binding, properties, and prototype/constructor cycles contain
+only handles, so the graph `Heap -> callable -> Cell -> handle` has no
+`shared_ptr` back-edge. There is no weak registry or manual capture cleanup. An
+escaped object/array/function retains an arena anchor; tracing collection of
+individual unreachable slots does not exist in Stage 1.
 
-Ordinary function allocation является атомарной 4-unit транзакцией: function
-entry, initial prototype object, writable `F.prototype` и writable
-`F.prototype.constructor === F`. Function internal prototype равен Function
-prototype, initial `F.prototype` наследует Object prototype. Замена property
-влияет только на будущие instances.
+Ordinary-function allocation is an atomic four-unit transaction: a function
+entry, initial prototype object, writable `F.prototype`, and writable
+`F.prototype.constructor === F`. The function's internal prototype is the
+Function prototype; the initial `F.prototype` inherits the Object prototype.
+Replacing the property affects only future instances.
 
-Class не создаёт отдельную observable identity: constructor является той же
-unified heap-backed function entry. Две explicit классификации решают разные
-задачи и присутствуют в binder, bytecode и runtime metadata:
+A class does not create a separate observable identity: its constructor is the
+same unified heap-backed function entry. Two explicit classifications serve
+different purposes and appear in binder, bytecode, and runtime metadata:
 
-- `FunctionFlavor` задаёт форму object и call policy: `ordinary_constructor`,
-  `class_constructor`, `method`, `script`;
-- `ConstructorKind` задаёт receiver timing: ordinary function и class без
-  `extends` — `base`, class с `extends` — `derived`, method/script — `none`.
+- `FunctionFlavor` determines object form and call policy:
+  `ordinary_constructor`, `class_constructor`, `method`, `script`;
+- `ConstructorKind` determines receiver timing: an ordinary function and a class
+  without `extends` are `base`, a class with `extends` is `derived`, and
+  method/script are `none`.
 
-Поведение не выводится из имени, AST spelling, наличия `super` или свойства
-`prototype`. Ordinary function callable/constructable с writable own prototype;
-class constructor constructable, но отвергает bare language call и имеет
-non-writable own prototype; method callable, non-constructable, без initial
-prototype allocation и с handle-only `[[HomeObject]]`. `CallableRef` остаётся
-internal payload той же entry.
+Behavior is not inferred from a name, AST spelling, the presence of `super`, or
+a `prototype` property. An ordinary function is callable/constructable with a
+writable own prototype; a class constructor is constructable but rejects a bare
+language call and has a non-writable own prototype; a method is callable,
+non-constructable, has no initial prototype allocation, and has a handle-only
+`[[HomeObject]]`. `CallableRef` remains the internal payload of the same entry.
 
-Base и derived class allocation — одна атомарная 4-unit транзакция: constructor
-header, initial prototype header, non-writable own `C.prototype` и writable
-`C.prototype.constructor === C`. Для base class parents равны
-`%Function.prototype%` и `%Object.prototype%`. Для `D extends B` constructor
-parent равен handle `B`, prototype parent — handle `B.prototype`; `extends null`
-сохраняет `%Function.prototype%` у constructor и null у initial prototype, но kind
-остаётся derived, поэтому default forwarding получает catchable `TypeError` при
-попытке вызвать отсутствующий parent. Inheritance/HomeObject/property edges
-содержат только handles и не требуют дополнительных units. Method header и
-installation property
-учитываются quota, но method не получает prototype object. Allocation fault
-проходит language exception path, а outer class binding до полной publication не
-получает value.
+Base and derived class allocation is one atomic four-unit transaction: constructor
+header, initial prototype header, non-writable own `C.prototype`, and writable
+`C.prototype.constructor === C`. A base class has the parents
+`%Function.prototype%` and `%Object.prototype%`. For `D extends B`, the
+constructor parent is handle `B` and the prototype parent is handle
+`B.prototype`; `extends null` retains `%Function.prototype%` for the constructor
+and null for the initial prototype, but the kind remains derived. Therefore
+default forwarding raises a catchable `TypeError` when it tries to call the
+missing parent. Inheritance/HomeObject/property links contain only handles and
+need no additional units. A method header and installation property count against
+the quota, but a method receives no prototype object. An allocation fault follows
+the language exception path, and the outer class binding receives no value before
+complete publication.
 
-Legacy colon-form `{ __proto__: value }`/`{ "__proto__": value }` не
-приближается обычным property store: lowering выдаёт одну stable diagnostic на
-span property. Computed `{ ["__proto__"]: value }` и shorthand `{ __proto__ }`
-являются ordinary own properties и не меняют prototype.
+Legacy colon-form `{ __proto__: value }`/`{ "__proto__": value }` is not
+approximated as an ordinary property store: lowering reports one stable
+diagnostic at the property span. Computed `{ ["__proto__"]: value }` and
+shorthand `{ __proto__ }` are ordinary own properties and do not change the
+prototype.
 
-#### 8.1.1 Portable `[[Call]]`, `[[Construct]]` и `instanceof`
 
-`make_closure` создаёт ordinary-constructor heap function entry и публикует только
-её handle. `make_class_constructor` atomically создаёт base class graph,
-`make_derived_class_constructor` принимает уже вычисленный superclass register и
-создаёт derived graph; `make_method` создаёт method entry, проверяемо принимает
-initialized HomeObject register и не может быть заменён `make_closure`. Call
-проверяет entry/callable slot и создаёт frame; bare call использует
-`this=undefined`, receiver call сохраняет исходный base даже если method найден
-на prototype.
+#### 8.1.1 Portable `[[Call]]`, `[[Construct]]`, and `instanceof`
 
-Bare call ordinary function разрешён. Bare call class constructor оценивает callee
-и arguments ровно один раз слева направо, затем выдаёт catchable `TypeError` на
-span call expression и не исполняет body. `new method(...)` аналогично сначала
-вычисляет arguments, затем выдаёт `TypeError` на span new expression. Extracted
-method остаётся callable с `this=undefined`; receiver call передаёт base.
+`make_closure` creates an ordinary-constructor heap function entry and publishes
+only its handle. `make_class_constructor` atomically creates a base-class graph;
+`make_derived_class_constructor` receives an already evaluated superclass
+register and creates a derived graph; `make_method` creates a method entry,
+verifiedly accepts an initialized HomeObject register, and cannot be substituted
+by `make_closure`. Call verifies the entry/callable slot and creates a frame; a
+bare call uses `this=undefined`, while a receiver call retains the original base
+even if the method is found on a prototype.
 
-Compiler выпускает `construct destination, constructor, argument_base,
-argument_count`: callee вычисляется один раз, arguments — один раз слева направо,
-после чего копируются в contiguous layout. Runtime check выполняется после
-arguments. Direct `new F()` вызывает `Construct(F, args, newTarget=F)`; alias
-сохраняет handle identity. Base constructor читает `newTarget.prototype`,
-выбирает object handle либо Object prototype fallback, создаёт receiver до
-defaults/body и вызывает body с initialized `this`. Object/array/function return
-заменяет receiver, primitive/null/undefined return оставляет receiver.
+A bare call to an ordinary function is permitted. A bare call to a class
+constructor evaluates the callee and arguments exactly once from left to right,
+then raises a catchable `TypeError` at the call-expression span and does not
+execute the body. `new method(...)` similarly evaluates arguments first and then
+raises `TypeError` at the new-expression span. An extracted method remains
+callable with `this=undefined`; a receiver call passes the base.
 
-Derived constructor создаёт frame без receiver: `this_initialized=false`, а
-defaults уже видят uninitialized `this`. `load_this` до успешного `super()` даёт
-catchable `ReferenceError`. `super_construct` берёт parent из internal
-`constructor_parent` current function, не из lexical superclass variable и не из
-`prototype.constructor`, и вызывает `Construct(parent, args, current newTarget)`.
-Успешный object result один раз инициализирует `this`; throw не меняет state,
-повторный successful super даёт `ReferenceError`. Многоуровневая цепочка сохраняет
-один most-derived `newTarget`, поэтому receiver base constructor-а наследует
-`Derived.prototype`.
+The compiler emits `construct destination, constructor, argument_base,
+argument_count`: the callee is evaluated once and arguments once, from left to
+right, then copied into a contiguous layout. The runtime check is made after
+arguments. Direct `new F()` invokes `Construct(F, args, newTarget=F)`; an alias
+preserves handle identity. A base constructor reads `newTarget.prototype`, selects
+an object handle or an Object-prototype fallback, creates the receiver before
+defaults/body, and calls the body with initialized `this`. An object/array/function
+return replaces the receiver; a primitive/null/`undefined` return leaves it.
 
-Derived completion нормализуется отдельно. Object/array/function return заменяет
-initialized или uninitialized `this`; implicit/explicit `undefined` требует
-initialized `this` и возвращает его; non-undefined primitive/null даёт
-`TypeError`. Missing super поэтому является dynamic language `ReferenceError`, а
-не статически запрещённым bytecode path. Return/throw/break/continue и nested
-finally используют общую completion machine, не теряя `this`/`newTarget` state.
+A derived constructor creates a frame without a receiver:
+`this_initialized=false`, and defaults already observe uninitialized `this`.
+`load_this` before a successful `super()` raises a catchable `ReferenceError`.
+`super_construct` takes the parent from the current function's internal
+`constructor_parent`, not from a lexical superclass variable or
+`prototype.constructor`, and invokes `Construct(parent, args, current newTarget)`.
+A successful object result initializes `this` exactly once; a throw does not
+change state, and a second successful super raises `ReferenceError`. A
+multi-level chain retains one most-derived `newTarget`, so the base constructor's
+receiver inherits `Derived.prototype`.
 
-Каждый call frame хранит current function handle и explicit `newTarget` Value.
-Bare/member call и nested ordinary function получают `undefined`; parameter
-defaults видят frame value. `load_new_target` запрещён только в script image.
-Изменение writable `C.prototype.constructor` не меняет ни `[[Construct]]`, ни
-`super()`, ни `instanceof`; assignment `C.prototype = value` отклоняется как
-запись non-writable property.
+Derived completion is normalized independently. An object/array/function return
+replaces initialized or uninitialized `this`; implicit/explicit `undefined`
+requires initialized `this` and returns it; a non-`undefined` primitive/null
+raises `TypeError`. A missing super is therefore a dynamic language
+`ReferenceError`, not a statically forbidden bytecode path. Return/throw/break/
+continue and nested finally blocks use the common completion machine without
+losing `this`/`newTarget` state.
 
-Super property использует реальный HomeObject: lookup base равен
-`HomeObject.[[Prototype]]`, receiver — current `this`. Для instance method
-HomeObject равен `D.prototype`, для static — `D`; constructor использует
-`D.prototype`. Get/Set opcodes принимают explicit saved receiver, computed key
-нормализуется один раз. Receiver-aware Set проверяет первый descriptor на base
-chain, отвергает non-writable property/array length и определяет own property на
-receiver, не меняя `B` или `B.prototype`. API уже готов к будущим accessors, хотя
-сам accessor syntax пока unsupported.
+Every call frame stores a current function handle and explicit `newTarget`
+`Value`. Bare/member calls and nested ordinary functions receive `undefined`;
+parameter defaults observe the frame value. `load_new_target` is forbidden only
+in a script image. Changing writable `C.prototype.constructor` changes neither
+`[[Construct]]`, `super()`, nor `instanceof`; assignment
+`C.prototype = value` is rejected as a store to a non-writable property.
 
-`instance_of destination, value, constructor` реализует упрощённый ECMAScript
-boundary без `Symbol.hasInstance`: RHS должен быть callable/constructable, его
-`prototype` — heap reference; primitive LHS даёт false, а heap LHS проходит
-cycle/depth-safe chain с identity comparison handles. Ошибки non-callable RHS,
-primitive prototype и traversal limit материализуются как catchable `TypeError`.
+A super property uses the real HomeObject: its lookup base is
+`HomeObject.[[Prototype]]` and its receiver is current `this`. For an instance
+method, the HomeObject is `D.prototype`; for a static method it is `D`; a
+constructor uses `D.prototype`. Get/Set opcodes receive an explicit saved
+receiver, and a computed key is normalized once. Receiver-aware Set checks the
+first descriptor on the base chain, rejects a non-writable property or array
+length, and defines an own property on the receiver without changing `B` or
+`B.prototype`. The API is ready for future accessors, although accessor syntax is
+still unsupported.
 
-Construct/super/property operations имеют полный `SourceSpan` и exceptional CFG
-edge. Verifier отдельно проверяет constructor/value/destination roles,
-contiguous construct range и
-overflow; `make_closure`, обе class creation operations, `make_method`,
-`super_construct`, super Get/Set и `load_this` также potentially throwing.
-Exceptional successor получает incoming register state, поэтому destination
-class/method/super result считается initialized только на normal edge.
+`instance_of destination, value, constructor` implements a simplified ECMAScript
+boundary without `Symbol.hasInstance`: the RHS must be callable/constructable,
+its `prototype` must be a heap reference, a primitive LHS returns false, and a
+heap LHS walks a cycle/depth-safe chain with identity-handle comparison.
+A non-callable RHS, primitive prototype, or traversal limit is materialized as a
+catchable `TypeError`.
 
-#### 8.1.2 Heritage evaluation и lexical publication
+Construct/super/property operations have a complete `SourceSpan` and an
+exceptional CFG edge. The verifier separately checks constructor/value/destination
+roles, a contiguous construct range, and overflow; `make_closure`, both class
+creation operations, `make_method`, `super_construct`, super Get/Set, and
+`load_this` can also throw. An exceptional successor receives incoming register
+state, so a destination holding a class/method/super result is initialized only
+on the normal edge.
 
-Class declaration predeclares mutable lexical TDZ outer cell. Class body получает
-другую immutable inner name cell для declaration и named expression; она видима
-constructor/method closures, но не outer scope. Последующий assignment outer name
-разрешён и не меняет self identity methods. Anonymous class expression inner cell
-не создаёт.
+#### 8.1.2 Heritage evaluation and lexical publication
 
-Evaluation имеет единственный порядок: создать/активировать inner cell и оставить
-его в TDZ; вычислить runtime heritage expression ровно один раз внутри private
-name scope; проверить superclass и inherited `prototype`; атомарно создать base
-или derived constructor/prototype graph; создать и define instance/static methods
-в source order; initialize inner cell значением C; только затем initialize outer
-declaration cell или вернуть value expression. Поэтому
-`class Self extends Self {}` получает inner-name `ReferenceError`, а fault heritage,
-allocation или method installation не публикует partial class value.
+A class declaration predeclares a mutable lexical TDZ outer cell. A class body
+receives a separate immutable inner-name cell for a declaration and named
+expression; it is visible to constructor/method closures but not to the outer
+scope. Later assignment to the outer name is allowed and does not change the
+self identity of methods. An anonymous class expression has no inner cell.
 
-Heritage принимает expression текущего runtime slice: identifier, member/call,
-`null` и generic instantiation. Type arguments erased без runtime references,
-`implements` также type-only. Constructable ordinary function является допустимым
-parent. Для non-null superclass требуется constructable function текущего heap и
-object/array/function/null `prototype`. Static lookup идёт через constructor edge,
-instance lookup — через prototype edge. Reassignment исходной outer variable
-после evaluation не меняет сохранённый handle graph.
+Evaluation has one order: create/activate the inner cell and leave it in the TDZ;
+evaluate the runtime heritage expression exactly once inside the private-name
+scope; validate the superclass and inherited `prototype`; atomically create the
+base or derived constructor/prototype graph; create and define instance/static
+methods in source order; initialize the inner cell with value C; only then
+initialize the outer declaration cell or return the expression value. Thus
+`class Self extends Self {}` gets an inner-name `ReferenceError`, while a
+heritage, allocation, or method-installation fault does not publish a partial
+class value.
 
-Отсутствующий base constructor — synthetic function metadata flavor
-`class_constructor`, kind `base`, exact class span и canonical verified body:
+Heritage accepts the current runtime-slice expressions: identifier, member/call,
+`null`, and generic instantiation. Type arguments are erased without runtime
+references; `implements` is type-only too. A constructable ordinary function is a
+valid parent. A non-null superclass must be a constructable function in the
+current heap with an object/array/function/null `prototype`. Static lookup uses
+the constructor link and instance lookup uses the prototype link. Reassignment of
+the original outer variable after evaluation does not modify the retained handle
+graph.
+
+A missing base constructor is synthetic function metadata with flavor
+`class_constructor`, kind `base`, an exact class span, and this canonical verified
+body:
 
 ~~~text
 load_undefined r0
 return_value r0
 ~~~
 
-Отсутствующий derived constructor имеет kind `derived` и canonical forwarding,
-который читает original argument vector frame без rest array:
+A missing derived constructor has kind `derived` and canonical forwarding that
+reads the original frame argument vector without a rest array:
 
 ~~~text
 super_construct_forward r0
 return_value r0
 ~~~
 
-Это bytecode, не textual rewrite и не host callback. Verifier требует exact
-body/metadata, direct-child target relation, valid
+This is bytecode, not a textual rewrite or host callback. The verifier requires
+the exact body/metadata, direct-child target relation, valid
 `FunctionFlavor`/`ConstructorKind`, initialized/in-range superclass/HomeObject/
-receiver/key registers и resource limits; повреждённый image отклоняется до
-dispatch. Он не пытается доказать, что каждый derived path вызывает `super()`:
-это проверяет dynamic this state.
+receiver/key registers, and resource limits; it rejects a corrupt image before
+dispatch. It does not try to prove that every derived path calls `super()`: that
+is enforced by dynamic `this` state.
 
-`Module::dump()` остаётся deterministic internal test format и показывает flavor,
-constructor kind, superclass, HomeObject, super operations и `load_new_target`.
-Например semantic sequence для derived class имеет следующий смысл (точные
-register/constant indices принадлежат compiler):
+`Module::dump()` remains a deterministic internal test format and shows flavor,
+constructor kind, superclass, HomeObject, super operations, and `load_new_target`.
+For example, the semantic sequence for a derived class has the following meaning
+(the exact register/constant indices belong to the compiler):
 
 ~~~text
 activate_lexical class-self Derived
@@ -586,27 +594,27 @@ initialize_local class-self Derived, rC
 initialize_local class Derived, rC
 ~~~
 
-### 8.2 Shapes (целевая GC-модель)
+### 8.2 Shapes (target GC model)
 
-Shape является immutable описанием layout объекта:
+A shape is an immutable description of an object's layout:
 
 - ordered property descriptors;
-- offsets inline/out-of-line storage;
+- inline/out-of-line storage offsets;
 - prototype identity;
-- attributes accessors;
+- accessor attributes;
 - transition table;
-- version/epoch для invalidation.
+- version/epoch for invalidation.
 
-Добавление обычного свойства переводит объект по shape transition. Частое
-удаление, нестабильные descriptors или большое число свойств переводят объект в
-dictionary mode.
+Adding an ordinary property transitions an object through a shape transition.
+Frequent deletion, unstable descriptors, or a large number of properties moves
+an object into dictionary mode.
 
-Изменение prototype либо descriptor увеличивает соответствующий epoch и
-инвалидирует optimized code, который зависел от старой цепочки.
+Changing a prototype or descriptor increments the corresponding epoch and
+invalidates optimized code that depended on the old chain.
 
 ### 8.3 Inline caches
 
-Каждый dynamic site имеет `FeedbackSlot`:
+Every dynamic site has a `FeedbackSlot`:
 
 ~~~text
 Uninitialized
@@ -615,19 +623,19 @@ Uninitialized
     -> Megamorphic(global lookup cache)
 ~~~
 
-Monomorphic property load выполняет:
+A monomorphic property load performs:
 
-1. guard HeapRef;
-2. guard ShapeId;
-3. direct load по известному offset;
-4. optional result-type guard только если этого требует последующий код.
+1. a HeapRef guard;
+2. a ShapeId guard;
+3. a direct load at the known offset;
+4. an optional result-type guard only when required by following code.
 
-IC data хранится в RW metadata, а executable pages остаются RX. Обновление IC не
-требует переписывания опубликованного машинного кода.
+IC data is held in RW metadata while executable pages remain RX. Updating an IC
+does not require rewriting published machine code.
 
-### 8.4 Оптимизированные arrays
+### 8.4 Optimized arrays
 
-Минимальный набор element kinds:
+The minimum element kinds are:
 
 - PackedInt32;
 - PackedDouble;
@@ -637,57 +645,56 @@ IC data хранится в RW metadata, а executable pages остаются RX
 - HoleyValue;
 - Dictionary.
 
-Переход element kind монотонен в сторону более общего представления. Запись
-HeapRef в старое поколение выполняет write barrier.
+An element-kind transition is monotonic toward a more general representation.
+Writing a HeapRef into the old generation performs a write barrier.
 
-Bounds check удаляется только при доказательстве диапазона или под guard,
-связанным с deopt point.
+A bounds check is removed only when a range is proven or under a guard tied to a
+deopt point.
 
 ### 8.5 Strings
 
-Наблюдаемая индексация строк соответствует UTF-16 code units. MVP использует
-flat UTF-16 и interned strings. Далее допускаются Latin-1 storage, slices и
-ropes, если flattening и indexing сохраняют семантику.
+Observable string indexing follows UTF-16 code units. The MVP uses flat UTF-16
+and interned strings. Latin-1 storage, slices, and ropes are allowed later if
+flattening and indexing preserve semantics.
 
-String interning не должен удерживать недостижимые строки навсегда: таблица
-использует weak references либо отдельную политику lifetime для symbols/module
-names.
+String interning must not retain unreachable strings forever: the table uses weak
+references or a separate lifetime policy for symbols/module names.
 
-## 9. Bytecode и interpreter
 
-### 9.1 Формат
+## 9. Bytecode and interpreter
 
-Выбирается register-based bytecode. Bytecode function содержит:
+### 9.1 Format
 
-- число virtual registers и arguments;
+Register-based bytecode is selected. A bytecode function contains:
+
+- the number of virtual registers and arguments;
 - constant pool;
 - instruction stream;
-- exception handler table;
-- source position table;
+- exception-handler table;
+- source-position table;
 - scope/debug table;
-- FeedbackVector layout;
-- loop headers и OSR metadata;
-- flags async/generator/strict/module.
+- `FeedbackVector` layout;
+- loop headers and OSR metadata;
+- async/generator/strict/module flags.
 
-Реализованный Stage 1 image использует четыре фиксированных `uint32` operands,
-per-function constant pool, `local_count`, `parameter_slots`, named-function
+The implemented Stage 1 image uses four fixed `uint32` operands,
+a per-function constant pool, `local_count`, `parameter_slots`, a named-function
 `self_slot`, transitive capture descriptors, parent function, `FunctionFlavor`,
-independent `ConstructorKind`, synthetic-default-constructor marker и `SourceSpan`
-у каждой instruction.
-`LocalDescriptor` сохраняет имя и kind
-`var/let/const/function/parameter/self/catch/class/class-self`. `dump()` — детерминированный
-тестовый формат, а не persistent bytecode ABI. Static property keys адресуются
-как проверенные string constant indices; runtime object handles в image
-отсутствуют.
+independent `ConstructorKind`, a synthetic-default-constructor marker, and a
+`SourceSpan` on every instruction. `LocalDescriptor` retains a name and kind
+`var/let/const/function/parameter/self/catch/class/class-self`. `dump()` is a
+deterministic test format, not a persistent bytecode ABI. Static property keys
+are addressed as verified string-constant indices; the image contains no runtime
+object handles.
 
-`ExceptionRegion` содержит half-open try interval, optional catch interval,
-optional finally interval и исходный span. Try interval включает normal leave,
-finally защищает try и catch, но не собственное тело. Regions могут быть
-вложенными; частично пересекающиеся regions недопустимы.
+`ExceptionRegion` contains a half-open try interval, optional catch interval,
+optional finally interval, and source span. The try interval includes normal
+leave; finally protects try and catch but not its own body. Regions can be
+nested; partially overlapping regions are invalid.
 
-Базовые инструкции:
+Core instructions:
 
-| Группа | Примеры |
+| Group | Examples |
 |---|---|
 | Data | `load_constant`, `move`, `load_undefined`, `load_this`, `load_new_target` |
 | Arithmetic | `add`, `subtract`, `multiply`, `divide`, `power` |
@@ -700,145 +707,147 @@ finally защищает try и catch, но не собственное тело
 | Async | CreatePromise, Await, ResumeAsync |
 | VM | CheckInterrupt, Safepoint |
 
-Instructions не содержат raw pointers. Все ссылки идут через indexes в constant
-pool, module cells или metadata tables.
+Instructions contain no raw pointers. All references use indices into the
+constant pool, module cells, or metadata tables.
 
 ### 9.2 Verifier
 
-Перед исполнением verifier проверяет:
+Before execution, the verifier checks:
 
-- границы registers/constants/feedback slots;
-- targets переходов только на instruction boundaries;
-- корректность handler regions;
-- definite initialization registers;
-- согласованность async suspension points;
-- допустимость privileged runtime opcodes;
-- лимиты размера и глубины.
+- bounds of registers/constants/feedback slots;
+- branch targets only at instruction boundaries;
+- handler-region correctness;
+- definite initialization of registers;
+- consistency of async suspension points;
+- admissibility of privileged runtime opcodes;
+- size and depth limits.
 
-Для class image gate дополнительно проверяет raw enums `FunctionFlavor` и
-`ConstructorKind`, compatibility matrix, pairing base/derived creation opcode с
-target metadata, direct-child parent relation, initialized superclass/HomeObject/
-super receiver, normalized computed key, super/new-target context, explicit super
-argument range и обе canonical default-constructor bodies. `make_method` не может
-создать ordinary function, `make_closure` — method/class constructor,
-`super_construct` допустим только в derived class constructor, а forwarding —
-только в synthetic derived default.
+For a class image, the gate additionally checks raw `FunctionFlavor` and
+`ConstructorKind` enums, the compatibility matrix, pairing of a base/derived
+creation opcode with target metadata, direct-child parent relation,
+initialized superclass/HomeObject/super receiver, normalized computed key,
+super/new-target context, explicit super argument range, and both canonical
+default-constructor bodies. `make_method` cannot create an ordinary function, and
+`make_closure` cannot create a method/class constructor; `super_construct` is
+allowed only in a derived class constructor, and forwarding only in a synthetic
+derived default.
 
-Stage 1 verifier уже проверяет raw opcode range, точную форму и нулевые unused
-operands, register/local/capture/constant/function bounds, local kind для lexical
-activation/initialization, direct-parent closure creation, capture sources,
-property-key constants, literal property/array counts и indices, overflow-safe
-call arguments, receiver layout, source spans, jumps и отсутствие fallthrough.
-Для lexical cells дополнительно проверяются статически очевидные double initialize
-и clone-before-initialize; динамически зависящий TDZ остаётся runtime check.
+The Stage 1 verifier already checks raw opcode range; exact form and zero unused
+operands; register/local/capture/constant/function bounds; local kind for lexical
+activation/initialization; direct-parent closure creation; capture sources;
+property-key constants; literal property/array counts and indices; overflow-safe
+call arguments; receiver layout; source spans; jumps; and lack of fallthrough.
+For lexical cells, it additionally checks statically obvious double
+initialization and clone-before-initialize; dynamically dependent TDZ remains a
+runtime check.
 
-Exception regions проверяются до исполнения: границы и порядок intervals,
-nesting без crossings, уникальные handler entries, обязательные
-`load_exception`/`end_finally` и запрет обычных jumps через handler/protected
-boundaries. CFG включает exceptional edges потенциально бросающих instructions,
-return/break/continue edges через finally и все возможные resume edges
-`end_finally`. Reachability, terminal paths и definite register initialization
-считаются на этом расширенном CFG. Interpreter повторяет verification перед
-каждым запуском. Allocation, key conversion, property get/set, receiver calls и
-object-coercing arithmetic/comparison входят в throwing set. На exceptional edge
-распространяется входное register state: destination throwing instruction
-инициализируется только на normal edge.
+Exception regions are checked before execution: interval bounds and order,
+nesting without crossings, unique handler entries, required
+`load_exception`/`end_finally`, and prohibition of ordinary jumps through
+handler/protected boundaries. The CFG includes exceptional edges for potentially
+throwing instructions, return/break/continue edges through finally, and every
+possible `end_finally` resume edge. Reachability, terminal paths, and definite
+register initialization are computed on this expanded CFG. The interpreter
+repeats verification before every run. Allocation, key conversion, property
+get/set, receiver calls, and object-coercing arithmetic/comparison are in the
+throwing set. Incoming register state propagates along an exceptional edge; a
+throwing instruction's destination is initialized only on the normal edge.
 
-Computed property operands имеют отдельный `property_key_register` kind и
-dataflow provenance. Только normal result `to_property_key` устанавливает этот
-факт; `move` переносит его, остальные записи сбрасывают, CFG join пересекает
-incoming facts. Поэтому каждый define/get/set computed key доказанно читает
-initialized, уже нормализованную строку, в том числе после branches и exceptional
-edges.
+Computed-property operands have a distinct `property_key_register` kind and
+dataflow provenance. Only a normal `to_property_key` result establishes this
+fact; `move` propagates it, other writes clear it, and a CFG join intersects
+incoming facts. Therefore every computed define/get/set key is proven to read an
+initialized, normalized string, including after branches and exceptional edges.
 
-JIT принимает только verified bytecode.
+JIT accepts only verified bytecode.
 
 ### 9.3 Interpreter
 
-Interpreter является эталонной runtime реализацией и точкой fallback. Его
-главная задача — корректность и быстрый startup, а не максимальная steady-state
-скорость.
+The interpreter is the reference runtime implementation and fallback point. Its
+primary goal is correctness and quick startup, not maximum steady-state speed.
 
-`InterpreterFrame` содержит current function handle, pc, registers, lexical
-environment, explicit `newTarget`, `this` value + initialization state, construct
-completion policy, original argument vector, caller destination и текущий handler
-state. Heap handles в registers разрешаются только execution heap-ом; frame и
-pending super continuation не хранят raw pointer на reallocate-able stack element.
-Tracing GC в portable slice отсутствует.
+`InterpreterFrame` contains the current function handle, PC, registers, lexical
+environment, explicit `newTarget`, `this` value plus initialization state,
+construction-completion policy, original argument vector, caller destination, and
+current handler state. Heap handles in registers are resolved only by the
+execution heap; a frame and a pending-super continuation do not retain a raw
+pointer to a reallocateable stack element. The portable slice has no tracing GC.
 
-Stage 1 реализует explicit frame с function/ip/registers/local cells/captures.
-`Cell` хранит `Value`, `initialized` и mutability. `activate_lexical` создаёт
-fresh uninitialized cell при block/loop/catch entry, declaration выполняет
-`initialize_local`, а checked loads/stores создают TDZ `ReferenceError`.
-Parameters сначала переводятся в uninitialized staging state, затем raw argument
-value/default обрабатывается и binding инициализируется слева направо; defaults
-не могут читать себя или более поздний parameter до initialization.
-`clone_lexical` после initializer до первого test и затем перед каждым update
-classic `for` копирует cell в новую iteration activation; ранее созданная closure
-продолжает владеть старой cell.
+Stage 1 implements an explicit frame with function/IP/registers/local
+cells/captures. `Cell` stores a `Value`, `initialized`, and mutability.
+`activate_lexical` creates a fresh uninitialized cell on block/loop/catch entry,
+a declaration performs `initialize_local`, and checked loads/stores raise TDZ
+`ReferenceError`. Parameters first enter an uninitialized staging state, then the
+raw argument value/default is processed and the binding is initialized from left
+to right; defaults cannot read themselves or a later parameter before
+initialization. After the initializer but before the first test, and then before
+each update, `clone_lexical` in a classic `for` copies a cell into a fresh
+iteration activation; a closure created earlier continues to own the old cell.
 
-Compiler не материализует reference как `Value`. Binder различает
-`binding/property/super_constructor/super_property/new_target/unresolved_typeof`,
-а bytecode compiler строит временный `Reference` вида binding, ordinary или super
-static/computed property. Base/receiver и computed key вычисляются один раз и
-сохраняются в registers для read/modify/write, update и call. `to_property_key`
-принимает только primitive key boundary; object/function keys не проходят
-приблизительную host conversion.
+The compiler does not materialize a reference as a `Value`. The binder
+distinguishes `binding/property/super_constructor/super_property/new_target/
+unresolved_typeof`, and the bytecode compiler builds a temporary `Reference` of
+binding, ordinary, or super static/computed property kind. A base/receiver and
+computed key are evaluated once and retained in registers for read/modify/write,
+update, and call. `to_property_key` accepts only a primitive key boundary;
+object/function keys do not receive approximate host conversion.
 
-Member/element call сначала получает callee из той же reference, затем упаковывает
-contiguous layout `receiver, arguments...` для `call_with_receiver`. Verifier
-проверяет весь диапазон и definite initialization. Bare call передаёт
-`undefined`; nested functions не наследуют receiver caller-а. Array literals
-создают заранее известную holey length и определяют только присутствующие
-elements, поэтому hole отличается от explicit `undefined`.
+A member/element call first retrieves the callee from the same reference, then
+packs the contiguous layout `receiver, arguments...` for `call_with_receiver`.
+The verifier checks the full range and definite initialization. A bare call
+passes `undefined`; nested functions do not inherit the caller's receiver. Array
+literals create a known holey length in advance and define only present elements,
+so a hole differs from explicit `undefined`.
 
-Control flow не кодируется special runtime values. `CompletionKind` различает
-normal, return, throw, break и continue; frame хранит stack `PendingFinally`.
-При выходе из protected interval pending completion сохраняется, выполняется
-innermost finally, а `end_finally` возобновляет его. Abrupt completion из finally
-сбрасывает заменённую запись, поэтому nested finally не теряют и не смешивают
-completion kinds.
+Control flow is not encoded as special runtime values. `CompletionKind`
+distinguishes normal, return, throw, break, and continue; a frame holds a
+`PendingFinally` stack. On exit from a protected interval, pending completion is
+saved, the innermost finally runs, and `end_finally` resumes it. An abrupt
+completion from finally clears the replaced record, so nested finally blocks
+neither lose nor conflate completion kinds.
 
-Общий instruction counter ограничивает всё call tree; отдельный quota ограничивает
-heap allocation. Uncaught throw и runtime fault сохраняют source position и
-TypeScript stack trace; `ReferenceError`/`TypeError` materialize ordinary Error
-object, а их span указывает на checked operation. Interpreter не включает и не
-вызывает x64 assembler.
+A common instruction counter limits the entire call tree; a separate quota limits
+heap allocation. An uncaught throw and a runtime fault retain source position and
+a TypeScript stack trace; `ReferenceError`/`TypeError` materialize an ordinary
+Error object, and their span identifies the checked operation. The interpreter
+does not include or invoke the x64 assembler.
 
-На call sites и loop backedges обновляются saturating hot counters. Feedback
-пишется в отдельный `FeedbackVector`, поэтому bytecode остаётся immutable и
-может безопасно кэшироваться.
+Saturating hot counters are updated at call sites and loop backedges. Feedback is
+written to a separate `FeedbackVector`, so bytecode remains immutable and can be
+cached safely.
 
-Generic semantic helpers общие для interpreter и JIT. Нельзя иметь две
-расходящиеся реализации ToPrimitive, property lookup или Promise resolution.
+Generic semantic helpers are shared by the interpreter and JIT. There must not
+be two diverging implementations of ToPrimitive, property lookup, or Promise
+resolution.
+
 
 ## 10. Tiered JIT
 
-### 10.1 Уровни
+### 10.1 Tiers
 
-| Tier | Вход | Назначение |
+| Tier | Input | Purpose |
 |---|---|---|
-| Interpreter | verified bytecode | минимальная latency, profiling, fallback |
-| Baseline JIT | bytecode | быстрый машинный код, generic helpers, простые IC |
+| Interpreter | verified bytecode | minimum latency, profiling, fallback |
+| Baseline JIT | bytecode | fast machine code, generic helpers, simple ICs |
 | Optimizing JIT | SSA IR + feedback | unboxing, inlining, specialization, LICM |
 
-Переход в baseline инициируется invocation/backedge threshold. Optimizing tier
-запускается только при достаточной стабильности feedback и ожидаемой окупаемости
-компиляции.
+The transition to baseline is initiated by an invocation/backedge threshold. The
+optimizing tier starts only when feedback is sufficiently stable and compilation
+is expected to pay for itself.
 
-Компиляция может выполняться background threads по immutable snapshot
-bytecode/feedback. Публикация версии происходит только после validation
-dependencies и полного seal кода.
+Compilation may run on background threads from immutable bytecode/feedback
+snapshots. A version is published only after dependency validation and the code
+has been fully sealed.
 
-Snapshot не содержит movable HeapRefs и не разрешает compiler thread
-разыменовывать isolate heap. В нём допустимы type classes, ShapeId/epochs,
-serializable literals, stable atom/function ids и rooted handle ids. Разрешение
-CodeRoots и финальная повторная проверка dependencies выполняются owner-worker
-isolate в safepoint перед публикацией EntryVersion.
+A snapshot contains no movable HeapRefs and does not allow a compiler thread to
+dereference an isolate heap. It may contain type classes, ShapeId/epochs,
+serializable literals, stable atom/function IDs, and rooted handle IDs. Resolving
+CodeRoots and final dependency revalidation occur in the owner-worker isolate at
+a safepoint before an EntryVersion is published.
 
-### 10.2 Быстрый `any`
+### 10.2 Fast `any`
 
-Для `AddAny dst, left, right` baseline path может быть:
+For `AddAny dst, left, right`, a baseline path may be:
 
 ~~~text
 if left.tag == Int32 and right.tag == Int32:
@@ -855,7 +864,7 @@ call RuntimeAddAny(left, right)
 if exception pending: jump exception exit
 ~~~
 
-Optimizing JIT при стабильном Number feedback строит:
+With stable Number feedback, the optimizing JIT builds:
 
 ~~~text
 GuardNumber(left)  [deopt id 41]
@@ -867,109 +876,110 @@ sum = F64Add(l, r)
 BoxF64 only when value escapes optimized region
 ~~~
 
-Таким образом, `any` внутри monomorphic hot loop не требует boxing и повторных
-tag checks на каждой операции. Guards остаются на границах специализации.
+Thus `any` inside a monomorphic hot loop requires neither boxing nor repeated tag
+checks for every operation. Guards remain at specialization boundaries.
 
 ### 10.3 SSA IR
 
-Optimizing IR имеет:
+The optimizing IR has:
 
-- basic blocks и phi nodes;
-- value, effect и control dependencies;
-- type lattice: Undefined, Null, Bool, Int32, Double, Number, String, BigInt,
-  Object(ShapeSet), Callable и Any;
-- explicit Guard, Convert, Box и Unbox nodes;
-- calls с side-effect summaries;
-- allocation nodes, допускающие escape analysis;
-- FrameState у каждой потенциально deoptimizing операции.
+- basic blocks and phi nodes;
+- value, effect, and control dependencies;
+- a type lattice: Undefined, Null, Bool, Int32, Double, Number, String, BigInt,
+  Object(ShapeSet), Callable, and Any;
+- explicit Guard, Convert, Box, and Unbox nodes;
+- calls with side-effect summaries;
+- allocation nodes eligible for escape analysis;
+- FrameState at every potentially deoptimizing operation.
 
-Минимальные passes:
+Minimum passes:
 
 1. CFG simplification.
-2. Constant folding с точной language semantics.
+2. Constant folding with exact language semantics.
 3. Type propagation.
 4. Representation selection.
 5. Guard elimination/dominance.
-6. Inlining по budget.
-7. Common subexpression elimination.
+6. Inlining within a budget.
+7. Common-subexpression elimination.
 8. Bounds-check elimination.
 9. Loop-invariant code motion.
-10. Escape analysis и scalar replacement.
+10. Escape analysis and scalar replacement.
 11. Linear-scan register allocation.
-12. Code generation и metadata emission.
+12. Code generation and metadata emission.
 
 ### 10.4 Deoptimization
 
-Каждый guard имеет `DeoptId`. `DeoptTable` отображает native PC/DeoptId в:
+Every guard has a `DeoptId`. `DeoptTable` maps a native PC/DeoptId to:
 
-- bytecode function и resume pc;
-- значения virtual registers;
-- locations в machine registers/stack/constants;
-- recipes boxing и materialization;
+- bytecode function and resume PC;
+- virtual-register values;
+- locations in machine registers/stack/constants;
+- boxing and materialization recipes;
 - inline call stack;
-- активный exception/async state.
+- active exception/async state.
 
-Каждая запись содержит `ResumeKind`:
+Each record contains a `ResumeKind`:
 
-| Kind | Смысл |
+| Kind | Meaning |
 |---|---|
-| Before | видимый эффект ещё не произошёл; bytecode-операцию можно выполнить |
-| After | эффект уже произошёл; продолжение начинается с successor |
-| Exception | `pending_exception` уже установлен; запускается поиск handler |
-| Continuation | многостадийный helper продолжает с сохранённого внутреннего state |
+| Before | the visible effect has not happened; the bytecode operation may execute |
+| After | the effect has happened; continuation starts at the successor |
+| Exception | `pending_exception` is already set; handler search starts |
+| Continuation | a multi-stage helper continues from retained internal state |
 
-При guard failure runtime:
+On guard failure, the runtime:
 
-1. сохраняет GPR/XMM в `DeoptContext`;
-2. по stack map публикует все machine-state roots до первой allocation;
-3. восстанавливает неаллоцирующие Value recovery recipes;
-4. материализует virtual objects;
-5. восстанавливает один или несколько InterpreterFrame;
-6. понижает confidence feedback;
-7. продолжает согласно `ResumeKind`.
+1. saves GPR/XMM registers in `DeoptContext`;
+2. publishes all machine-state roots through the stack map before the first
+   allocation;
+3. reconstructs non-allocating `Value` recovery recipes;
+4. materializes virtual objects;
+5. restores one or more `InterpreterFrame` values;
+6. lowers feedback confidence;
+7. continues according to `ResumeKind`.
 
-Deopt не является исключением и не должен быть видим программе.
-Call, store, ToPrimitive и другая операция с наблюдаемым эффектом никогда не
-повторяется после того, как эффект уже произошёл.
+Deopt is not an exception and must not be visible to the program. A call, store,
+ToPrimitive, or any other operation with an observable effect is never repeated
+after that effect has occurred.
 
 ### 10.5 OSR
 
-`LoopHeader` хранит OSR counter и карту interpreter registers в ожидаемые
-representations optimized loop. Вход разрешён только после guards. При failure
-исполнение остаётся в текущем tier.
+`LoopHeader` stores an OSR counter and a mapping from interpreter registers to
+the expected representations in an optimized loop. Entry is allowed only after
+guards. On failure, execution stays in the current tier.
 
-Выход из optimized loop использует обычный deopt metadata. OSR запрещён в
-участках без полной FrameState.
+Exit from an optimized loop uses ordinary deopt metadata. OSR is forbidden in
+regions without a complete FrameState.
 
 ### 10.6 Invalidation
 
-Optimized `CodeObject` хранит dependency tokens:
+An optimized `CodeObject` stores dependency tokens:
 
 - shape/prototype epoch;
-- module cell version;
-- builtin identity/version;
-- callee entry generation;
+- module-cell version;
+- built-in identity/version;
+- callee-entry generation;
 - runtime feature flags.
 
-Semantic dependency change сначала помечает версию invalid, затем атомарно
-переключает stable entry на baseline. Активные frames удерживают байты от
-reclamation и обязаны выйти через deopt protocol. Обычный tier replacement без
-изменения семантики может сразу пометить старую версию retired и разрешить
-активным frames закончить её.
+A semantic dependency change first marks a version invalid, then atomically
+switches the stable entry to baseline. Active frames retain the bytes against
+reclamation and must leave through the deopt protocol. An ordinary tier
+replacement with no semantic change may mark the old version retired immediately
+and permit active frames to finish it.
 
-Lifetime retirement и semantic invalidation — разные операции. Если изменение
-prototype/module/builtin делает предположение активного frame неверным, такой
-frame не имеет права просто завершить старый код. Потенциально reentrant runtime
-calls и safepoints проверяют invalidation epoch и выполняют deopt. Между такими
-точками операция либо защищена локальным guard, либо compiler должен доказать,
-что зависимость не может измениться. Новые вызовы после invalidation входят в
-baseline/generic entry.
+Lifetime retirement and semantic invalidation are distinct operations. If a
+prototype/module/built-in change makes an active frame's assumption false, that
+frame must not simply finish old code. Potentially reentrant runtime calls and
+safepoints check the invalidation epoch and deopt. Between those points, an
+operation is either protected by a local guard or the compiler must prove that
+the dependency cannot change. New calls after invalidation enter baseline/generic
+entry.
 
-## 11. Calling convention и code metadata
+## 11. Calling convention and code metadata
 
 ### 11.1 Generic entry ABI
 
-Первый ABI должен быть простым и проверяемым:
+The first ABI must be simple and verifiable:
 
 ~~~cpp
 RawValue JitEntry(
@@ -980,23 +990,23 @@ RawValue JitEntry(
     std::uint32_t argc) noexcept;
 ~~~
 
-На границе host/JIT используется Win64 ABI. Внутри optimized code разрешён
-собственный fast-call ABI с unboxed arguments, но каждая такая версия имеет
-generic entry trampoline с guards.
+The host/JIT boundary uses the Win64 ABI. Optimized code may use its own
+fast-call ABI with unboxed arguments, but every such version has a generic-entry
+trampoline with guards.
 
-До первого safepoint trampoline регистрирует `callee`, `this_value` и диапазон
-`argv` как roots либо копирует их в полностью инициализированный VM frame.
-`argv` не может ссылаться на неописанную область native stack.
+Before its first safepoint, the trampoline registers `callee`, `this_value`, and
+the `argv` range as roots or copies them into a fully initialized VM frame.
+`argv` must not point to an undescribed region of the native stack.
 
-Runtime helpers не бросают C++ exceptions через JIT frames. Ошибка записывается
-в `ThreadState::pending_exception`, а helper возвращает отдельный tagged status
-или переходит по явному control edge; language `RawValue` не используется как
-exception sentinel.
+Runtime helpers do not throw C++ exceptions through JIT frames. An error is
+stored in `ThreadState::pending_exception`, while a helper returns a separate
+tagged status or follows an explicit control edge; a language `RawValue` is not
+used as an exception sentinel.
 
 ### 11.2 Stable entry
 
-Каждая callable function имеет неподвижную `EntryCell`, которая публикует target
-и generation как одну immutable версию:
+Every callable function has an immovable `EntryCell` that publishes target and
+generation as one immutable version:
 
 ~~~cpp
 struct EntryVersion {
@@ -1012,217 +1022,220 @@ struct EntryCell {
 };
 ~~~
 
-Calls идут через entry cell либо immutable trampoline. Tier-up публикует новый
-`EntryVersion*` release-store, а caller читает acquire-load. Target и generation
-никогда не наблюдаются из разных версий.
+Calls pass through an entry cell or immutable trampoline. Tier-up publishes a new
+`EntryVersion*` with a release store, and the caller reads it with an acquire
+load. Target and generation are never observed from different versions.
 
-Caller входит в thread-local code-read epoch/hazard до загрузки `current` и
-остаётся в нём до регистрации callee frame либо возврата. Это закрывает окно, в
-котором target уже загружен, но return address/frame ещё не виден reclaimer-у.
-Для доказанно стабильных direct calls optimizing JIT регистрирует dependency и
-удерживает code-lifetime edge на callee; MVP использует только stable entries.
+Before loading `current`, a caller enters a thread-local code-read epoch/hazard
+and remains there until it registers the callee frame or returns. This closes the
+window in which a target is loaded but its return address/frame is still
+invisible to the reclaimer. For proven-stable direct calls, the optimizing JIT
+registers a dependency and retains a code-lifetime edge to the callee; the MVP
+uses stable entries only.
 
-Это дешевле `atomic<shared_ptr>` на каждом вызове. Lifetime кода обеспечивается
-epoch/safepoint reclamation.
+This is cheaper than `atomic<shared_ptr>` on every call. Code lifetime is
+provided by epoch/safepoint reclamation.
 
 ### 11.3 CodeObject
 
-`CodeObject` содержит:
+`CodeObject` contains:
 
 - RX code range;
-- native constant pool без GC pointers;
-- relocation records до публикации;
+- native constant pool without GC pointers;
+- relocation records before publication;
 - entry offsets;
-- safepoints и stack maps;
+- safepoints and stack maps;
 - PC-to-source map;
 - exception/landing metadata;
-- DeoptTable и FrameStates;
+- DeoptTable and FrameStates;
 - dependency tokens;
 - unwind metadata;
-- список RW IC/entry cells;
+- a list of RW IC/entry cells;
 - lifecycle state: Building, Published, Retired, Reclaimed;
-- отдельный semantic-valid/invalidation epoch.
+- separate semantic-valid/invalidation epoch.
 
-После Published байты и метаданные, читаемые signal/crash machinery, immutable.
-GC-managed literals не встраиваются в RX code как raw pointers. Они находятся в
-трассируемом RW `CodeRoots` sidecar, а машинный код обращается к ним через
-стабильную indirection/index. Moving GC обновляет sidecar, не переписывая код.
+After Published, bytes and metadata read by signal/crash machinery are immutable.
+GC-managed literals are not embedded as raw pointers in RX code. They reside in a
+traced RW `CodeRoots` sidecar, and machine code reaches them through a stable
+indirection/index. A moving GC updates the sidecar without rewriting code.
 
-## 12. Развитие текущей `tsc_machine`
 
-Текущее состояние подтверждается непосредственно реализацией:
+## 12. Evolution of the current `tsc_machine`
 
-- [`CodeBuffer` и минимальный x64 assembler](../include/tsc/machine.hpp);
-- [`ExecutableMemory`, W^X publication и cache flush](../src/machine.cpp);
-- [`FunctionSlot` и concurrent lifetime tests](../tests/machine_tests.cpp);
-- [явный список отсутствующих frontend/backend-возможностей](../README.md).
+The current state is confirmed directly by the implementation:
 
-Сегодня pipeline начинается с ручных вызовов assembler из C++, а не с `.ts`.
-`CodeArena` создаёт отдельную executable allocation для каждой версии, а
-`FunctionSlot` выполняет atomic `shared_ptr` load на каждом вызове. Это
-корректные PoC-механизмы, но не окончательные code heap и JIT dispatch.
+- [`CodeBuffer` and the minimal x64 assembler](../include/tsc/machine.hpp);
+- [`ExecutableMemory`, W^X publication, and cache flush](../src/machine.cpp);
+- [`FunctionSlot` and concurrent lifetime tests](../tests/machine_tests.cpp);
+- [the explicit list of missing frontend/backend capabilities](../README.md).
 
-### 12.1 Что сохраняется
+Today the pipeline begins with manual assembler calls from C++, not from `.ts`.
+`CodeArena` creates a separate executable allocation for every version, and
+`FunctionSlot` loads an atomic `shared_ptr` on every call. These are correct PoC
+mechanisms, but they are not the final code heap or JIT dispatch.
 
-Текущие компоненты полезны:
+### 12.1 What is retained
 
-- `CodeBuffer` и little-endian emission;
-- labels и rel32 fixups;
-- `ExecutableMemory` с RW -> RX и `FlushInstructionCache`;
-- RAII lifetime опубликованного кода;
-- тесты page protection и concurrent version replacement;
-- `raw()` как временный escape hatch для bring-up tests.
+The current components remain useful:
 
-### 12.2 Что расширяется или заменяется
+- `CodeBuffer` and little-endian emission;
+- labels and rel32 fixups;
+- `ExecutableMemory` with RW -> RX and `FlushInstructionCache`;
+- RAII lifetime for published code;
+- page-protection and concurrent-version-replacement tests;
+- `raw()` as a temporary escape hatch for bring-up tests.
 
-| Сейчас | Требуемое состояние |
+### 12.2 What is extended or replaced
+
+| Current state | Required state |
 |---|---|
-| Несколько GPR register-register ops | memory addressing, shifts, bit ops, multiply/divide |
-| Нет floating point | SSE2 scalar double, conversions, comparisons |
-| Локальные rel32 labels | relocations, external symbols, RIP-relative pools, thunks |
-| Ручной stack adjustment | frame builder, spills, Win64 shadow space/alignment |
-| Нет unwind | unwind info и регистрация function tables |
-| Один fresh allocation на версию | slab/chunk code heap и size classes |
-| `FunctionSlot` с shared_ptr pin | EntryCell + epoch/safepoint reclamation |
-| Immutable code без IC model | RX code + отдельные RW IC cells |
-| Typed C++ function pointer | generic VM ABI и guarded fast-call ABI |
+| Several GPR register-to-register operations | memory addressing, shifts, bit operations, multiply/divide |
+| No floating point | SSE2 scalar double, conversions, comparisons |
+| Local rel32 labels | relocations, external symbols, RIP-relative pools, thunks |
+| Manual stack adjustment | frame builder, spills, Win64 shadow space/alignment |
+| No unwind | unwind information and function-table registration |
+| One fresh allocation per version | slab/chunk code heap and size classes |
+| `FunctionSlot` with `shared_ptr` pin | EntryCell + epoch/safepoint reclamation |
+| Immutable code without IC model | RX code + separate RW IC cells |
+| Typed C++ function pointer | generic VM ABI + guarded fast-call ABI |
 
-Минимальный x64 backend API должен добавить:
+The minimal x64 backend API must add:
 
 - `Mem{base,index,scale,disp}`;
-- byte/word/dword/qword loads и stores;
-- `lea`, `test`, shifts, `imul`, checked arithmetic primitives;
+- byte/word/dword/qword loads and stores;
+- `lea`, `test`, shifts, `imul`, checked-arithmetic primitives;
 - `movsd/addsd/subsd/mulsd/divsd/ucomisd/cvtsi2sd/cvttsd2si`;
-- indirect `call/jmp`;
-- push/pop либо формальный prologue/epilogue builder;
-- constant pools и relocation kinds;
-- register sets и clobber descriptions;
+- indirect `call`/`jmp`;
+- push/pop or a formal prologue/epilogue builder;
+- constant pools and relocation kinds;
+- register sets and clobber descriptions;
 - safepoint labels;
 - unwind emission;
-- CPU feature detection.
+- CPU-feature detection.
 
-`raw()` не используется production compiler-ом: любое требуемое кодирование
-получает типизированный assembler API и unit tests.
+`raw()` is not used by the production compiler: every required encoding receives a
+typed assembler API and unit tests.
 
-### 12.3 Code heap и W^X
+### 12.3 Code heap and W^X
 
-MVP может продолжать публиковать один immutable allocation на `CodeObject`.
-Production code heap использует page-aligned chunks, которые заполняются в RW,
-после чего целиком и навсегда seal-ятся RX.
+The MVP may continue to publish one immutable allocation per `CodeObject`. The
+production code heap uses page-aligned chunks filled while RW, then sealed
+entirely and permanently as RX.
 
-Patchable state находится в отдельных RW data pages. Самомодифицирующийся код и
-RWX запрещены. Старые chunks освобождаются только после того, как ни один thread
-не может иметь instruction pointer внутри них.
+Patchable state lives in separate RW data pages. Self-modifying code and RWX are
+forbidden. Old chunks are released only after no thread can have an instruction
+pointer inside them.
 
-На Windows необходимо дополнительно учитывать CFG/CET policy и регистрировать
-валидные indirect targets и unwind tables там, где это требуется конфигурацией
-процесса.
+On Windows, CFG/CET policy must also be considered, and valid indirect targets
+and unwind tables must be registered where required by process configuration.
 
 ## 13. Garbage collector
 
-### 13.1 Модель heap
+### 13.1 Heap model
 
-У каждого isolate собственный GC heap. MVP:
+Every isolate has its own GC heap. MVP:
 
 - bump-pointer nursery;
 - stop-the-isolate minor copying collection;
-- old generation mark-sweep;
+- old-generation mark-sweep;
 - remembered set/card table;
-- large object space;
-- precise roots для interpreter и JIT;
-- handle scopes для C++.
+- large-object space;
+- precise roots for interpreter and JIT;
+- handle scopes for C++.
 
 Production evolution:
 
-- concurrent marking old generation;
-- incremental marking с bounded slices;
+- concurrent marking of the old generation;
+- incremental marking with bounded slices;
 - selective compaction;
 - parallel sweeping;
-- weak references и finalization;
-- allocation sampling и heap snapshots.
+- weak references and finalization;
+- allocation sampling and heap snapshots.
 
-При переходе к concurrent marking базовой схемой является SATB pre-write
-barrier для старого поколения вместе с generational card post-write barrier.
-Root snapshot начинается только через safepoint handshake owner-worker isolate.
+When moving to concurrent marking, the baseline scheme is an SATB pre-write
+barrier for the old generation together with a generational card post-write
+barrier. A root snapshot starts only through an owner-worker-isolate safepoint
+handshake.
 
-### 13.2 Safepoints и roots
+### 13.2 Safepoints and roots
 
-Safepoints находятся:
+Safepoints occur:
 
-- перед/после runtime calls, способных выделять память;
-- на loop backedges;
-- в function prologues по interrupt budget;
-- перед suspension/await;
-- в explicit `CheckInterrupt`.
+- before/after runtime calls that can allocate;
+- on loop backedges;
+- in function prologues by interrupt budget;
+- before suspension/await;
+- in explicit `CheckInterrupt`.
 
-Stack map описывает для каждого safepoint:
+A stack map describes every safepoint:
 
 - boxed Values;
 - compressed/unboxed HeapRefs;
 - spill slots;
-- inline frames/materialization roots.
+- inline-frame/materialization roots.
 
-JIT code не может вызвать allocation helper без stack map.
-Decoded raw и derived heap pointers не могут быть live через safepoint; адрес
-после него повторно вычисляется из обновлённого HeapRef.
+JIT code must not call an allocation helper without a stack map. Decoded raw and
+derived heap pointers cannot be live across a safepoint; after it, an address is
+recomputed from the updated HeapRef.
 
-Полный root set isolate включает globals и module cells, interpreter/JIT frames,
-handle chains, pending exception, task/microtask queues, Promise reactions,
-async frames, scheduler-owned continuations и traced CodeRoots/IC sidecars.
-Внешние inbox/IO records не содержат GC pointers.
+An isolate's complete root set includes globals and module cells,
+interpreter/JIT frames, handle chains, a pending exception, task/microtask queues,
+Promise reactions, async frames, scheduler-owned continuations, and traced
+CodeRoots/IC sidecars. External inbox/I/O records contain no GC pointers.
 
 ### 13.3 Write barriers
 
-Store HeapRef выполняет:
+A HeapRef store performs:
 
-- generational barrier old -> young;
-- incremental marking barrier при активной marking phase;
-- shape/element-kind transition до публикации нового значения;
-- release semantics только для явно shared runtime cells.
+- a generational old-to-young barrier;
+- an incremental-marking barrier when marking is active;
+- a shape/element-kind transition before publishing the new value;
+- release semantics only for explicitly shared runtime cells.
 
-Обычные объекты isolate не требуют atomic fields, поскольку одновременно имеют
-не более одного mutator thread.
+Ordinary isolate objects need no atomic fields because no more than one mutator
+thread accesses an isolate at a time.
 
-## 14. Многопоточность
+## 14. Multithreading
 
 ### 14.1 Isolate model
 
-Основная единица параллелизма — `Isolate`:
+The primary unit of parallelism is an `Isolate`:
 
-- собственный heap и GC;
+- its own heap and GC;
 - globals/module instances;
-- FeedbackVectors и JIT dependencies;
+- FeedbackVectors and JIT dependencies;
 - microtask queue;
-- pending exceptions и async frames;
-- один mutator thread в каждый момент времени.
+- pending exceptions and async frames;
+- one mutator thread at any given time.
 
-Isolate может мигрировать между worker threads только на scheduler boundary, где
-на OS stack исходного worker нет C++/JIT frames этого isolate. Внутренний
-safepoint сам по себе недостаточен. Досрочная миграция требует deopt и
-материализации переносимой interpreter continuation.
+An isolate may migrate between worker threads only at a scheduler boundary where
+the originating worker's OS stack contains no C++/JIT frames for the isolate. An
+internal safepoint alone is insufficient. Early migration requires deopt and
+materialization of a transferable interpreter continuation.
 
-Общий work-stealing pool запускает runnable isolates/tasks. Два worker-а никогда
-не исполняют один isolate одновременно.
+A shared work-stealing pool runs runnable isolates/tasks. Two workers never
+execute one isolate at the same time.
 
-Планировщик использует явные состояния:
+The scheduler uses explicit states:
 
 ~~~text
 Idle -> Queued -> Running -> Queued/Idle
                          \-> Stopping -> Terminated
 ~~~
 
-Переход `Running -> Idle` обязан после CAS повторно проверить external inbox:
-иначе событие, опубликованное между последней проверкой очереди и переходом в
-Idle, может потерять wakeup. Внешний поток имеет право менять только inbox и
-run-state token; прямой доступ к heap запрещён.
+After CAS, the `Running -> Idle` transition must recheck the external inbox;
+otherwise an event published between the final queue check and transition to Idle
+can lose a wakeup. An external thread may change only the inbox and run-state
+token; direct heap access is forbidden.
 
-Очереди и поздние I/O completions адресуют isolate через
-`IsolateToken{id,generation}` либо strong runtime pin. После termination старый
-token не может выбрать новый isolate с тем же числовым id.
+Queues and late I/O completions address an isolate through
+`IsolateToken{id,generation}` or a strong runtime pin. After termination, an old
+token cannot select a new isolate with the same numeric ID.
 
-### 14.2 Actors и channels
+### 14.2 Actors and channels
 
-Параллельная работа создаётся host/library API без нового синтаксиса TypeScript:
+Parallel work is created through host/library API rather than new TypeScript
+syntax:
 
 ~~~ts
 const worker = await Isolate.spawn("./worker.ts", initData);
@@ -1230,106 +1243,110 @@ await worker.channel.send(message);
 const result = await worker.channel.receive();
 ~~~
 
-Передача допускает:
+Transfer permits:
 
 - structured clone;
 - immutable shared blobs;
-- transfer ownership для ArrayBuffer/ресурсов;
-- handles на host capabilities по явной политике.
+- transfer of ownership for ArrayBuffer/resources;
+- handles to host capabilities under explicit policy.
 
-Обычный HeapRef, Promise, closure или mutable object не пересекает isolate
-boundary.
+An ordinary HeapRef, Promise, closure, or mutable object does not cross an
+isolate boundary.
 
-Channel гарантирует FIFO для одной пары sender/receiver. Backpressure задаётся
-bounded capacity; `send` возвращает Promise и не блокирует системный поток.
-Успешная публикация сообщения выполняет release, а получение — acquire.
-Transferable backing store отсоединяется у отправителя до release и становится
-доступным получателю только после acquire.
+A channel guarantees FIFO for one sender/receiver pair. Backpressure uses bounded
+capacity; `send` returns a Promise and does not block an OS thread. Successful
+message publication performs release, and receipt performs acquire. A transferable
+backing store is detached from the sender before release and becomes available to
+the receiver only after acquire.
 
 ### 14.3 Shared memory
 
-Общая память ограничена `SharedBuffer` и typed views. Она не содержит HeapRef.
+Shared memory is limited to `SharedBuffer` and typed views. It contains no
+HeapRefs.
 
-MVP разрешает shared mutation только через `Atomics` с sequentially-consistent
-операциями. Позднее API может явно добавить acquire/release/relaxed variants,
-если memory model будет формально описан.
+The MVP permits shared mutation only through sequentially consistent `Atomics`
+operations. The API may later add explicit acquire/release/relaxed variants if
+the memory model is formally specified.
 
-Обычный mutable доступ к `SharedBuffer` в MVP запрещён verifier/runtime API.
-Если позднее появятся non-atomic reads/writes, их tear/race semantics сначала
-фиксируется отдельным ADR и реализуется без неопределённого поведения C++.
+Ordinary mutable access to `SharedBuffer` is prohibited by the MVP verifier and
+runtime API. If non-atomic reads/writes appear later, their tear/race semantics
+must first be fixed in a separate ADR and implemented without C++ undefined
+behavior.
 
-MVP предоставляет `Atomics.waitAsync`, который паркует continuation, а не
-scheduler worker. Синхронный `Atomics.wait` до появления stack/yield maps
-разрешён только в явно выделенном blocking isolate либо отвергается runtime-ом.
-Сравнение ожидаемого значения и регистрация waiter имеют одну linearization
-point, чтобы notification между этими действиями не терялся.
+The MVP provides `Atomics.waitAsync`, which parks a continuation rather than a
+scheduler worker. Synchronous `Atomics.wait` before stack/yield maps exist is
+permitted only in an explicitly designated blocking isolate or is rejected by the
+runtime. Comparing the expected value and registering a waiter have one
+linearization point so a notification between them cannot be lost.
 
-### 14.4 Отказ от общего object heap
+### 14.4 No shared object heap
 
-Concurrent shared object heap не входит в основной дизайн, потому что потребует:
+A concurrent shared object heap is outside the core design because it would
+require:
 
-- atomic object fields либо data-race rules;
-- синхронизацию shape transitions и prototype epochs;
+- atomic object fields or data-race rules;
+- synchronized shape transitions and prototype epochs;
 - cross-thread write barriers;
-- global safepoints или значительно более сложный GC;
-- межпоточное invalidation inline caches;
-- защиту Promise/closure/module state.
+- global safepoints or a substantially more complex GC;
+- cross-thread inline-cache invalidation;
+- protection for Promise/closure/module state.
 
-Если такой режим появится, он будет отдельным opt-in memory domain, а не
-изменением семантики обычных объектов.
+If this mode appears, it will be a separate opt-in memory domain rather than a
+semantic change to ordinary objects.
+
 
 ## 15. Async runtime
 
 ### 15.1 Lowering `async`/`await`
 
-Async function lowering-уется в heap-resident state machine:
+An async function is lowered into a heap-resident state machine containing:
 
 - program counter/state;
-- сохранённые locals;
+- saved locals;
 - lexical environment;
-- result promise capability;
+- result-Promise capability;
 - exception state;
-- cancellation observation token как extension;
-- ссылка на isolate.
+- cancellation-observation token as an extension;
+- a reference to the isolate.
 
-Вызов async function синхронно исполняет тело до первой реальной suspension
-point и сразу возвращает result Promise. Синхронный throw внутри тела превращает
-result Promise в rejected, а не выходит C++/host exception через вызывающий
-frame.
+Calling an async function synchronously executes its body through the first real
+suspension point and immediately returns the result Promise. A synchronous throw
+inside the body turns the result Promise into a rejection rather than escaping as
+a C++/host exception through the caller frame.
 
-`Await` выполняет PromiseResolve semantics, сохраняет live state и всегда ставит
-continuation в microtask queue. Даже уже fulfilled promise никогда не продолжает
-async function синхронно.
+`Await` performs PromiseResolve semantics, preserves live state, and always puts
+the continuation into the microtask queue. Even an already fulfilled promise never
+continues an async function synchronously.
 
-JIT рассматривает suspension point как полный safepoint. Все live unboxed values
-имеют boxing/materialization recipes.
+The JIT treats a suspension point as a full safepoint. Every live unboxed value
+has boxing/materialization recipes.
 
 ### 15.2 Event loop
 
-В каждом isolate существуют:
+Every isolate has:
 
-- FIFO microtask queue;
-- очередь runnable tasks;
+- a FIFO microtask queue;
+- a queue of runnable tasks;
 - timers;
 - inbound actor messages;
 - I/O completions;
 - interrupt/cancellation flags.
 
-Promise принадлежит ровно одному isolate. Его state и reaction list не требуют
-атомиков; IO/actor thread публикует только completion record во внешний inbox,
-а settlement выполняет текущий owner-worker isolate.
+A Promise belongs to exactly one isolate. Its state and reaction list need no
+atomics; an I/O/actor thread publishes only a completion record to the external
+inbox, and settlement is performed by the current owner-worker isolate.
 
-После task runtime дренирует microtasks согласно выбранному compatibility
-contract, затем возвращает isolate scheduler-у. Бесконечная microtask chain
-ограничивается fairness budget с диагностикой/starvation policy.
+After a task, the runtime drains microtasks under the selected compatibility
+contract and then returns the isolate to the scheduler. An infinite microtask
+chain is limited by a fairness budget with a diagnostic/starvation policy.
 
-Fairness yield может отдать физический worker другому isolate, но текущий
-isolate остаётся в состоянии microtask checkpoint. Следующий macrotask этого
-isolate не начинается, пока его microtask queue не опустеет.
+A fairness yield may give the physical worker to another isolate, but the current
+isolate remains at the microtask checkpoint. The next macrotask for that isolate
+does not begin until its microtask queue is empty.
 
 ### 15.3 I/O
 
-Windows host backend использует IOCP. Platform-independent интерфейс:
+The Windows host backend uses IOCP. The platform-independent interface is:
 
 ~~~cpp
 struct IoReactor {
@@ -1339,164 +1356,167 @@ struct IoReactor {
 };
 ~~~
 
-Completion никогда не исполняет пользовательский код на reactor thread. Она
-только публикует runnable continuation соответствующему isolate.
+A completion never executes user code on a reactor thread. It only publishes the
+corresponding runnable continuation to the isolate.
 
-Буфер активной I/O операции размещается в стабильном off-heap backing store:
-pointer внутрь moving heap нельзя передавать Windows kernel. Completion и
-cancellation соревнуются через один terminal state; ровно один путь публикует
-continuation, а проигравший только освобождает native resources.
-`CancelIoEx` не означает немедленное освобождение `IoRequest`: request и backing
-store живут до фактического completion packet. Reactor хранит только
-generation-safe continuation id, но не GC pointer.
+The buffer of an active I/O operation resides in stable off-heap backing storage:
+a pointer into a moving heap cannot be passed to the Windows kernel. Completion
+and cancellation race through one terminal state; exactly one path publishes the
+continuation and the losing path only releases native resources.
+`CancelIoEx` does not permit immediate release of `IoRequest`: the request and
+backing store remain alive until the actual completion packet. The reactor retains
+only a generation-safe continuation ID, not a GC pointer.
 
-### 15.4 Cancellation и structured concurrency
+### 15.4 Cancellation and structured concurrency
 
-Стандартный Promise сам по себе не становится отменяемым. TSVM предоставляет
-library-level `CancellationToken` и `TaskGroup`:
+A standard Promise does not become cancelable on its own. TSVM provides
+library-level `CancellationToken` and `TaskGroup`:
 
-- отмена кооперативна;
-- наблюдается на await, interrupt checks и cancellable host operations;
-- завершение TaskGroup ждёт или отменяет дочерние tasks по политике;
-- unhandled rejection и detached task имеют явную diagnostic policy.
+- cancellation is cooperative;
+- it is observed at await, interrupt checks, and cancelable host operations;
+- TaskGroup completion waits for or cancels child tasks according to policy;
+- unhandled rejection and detached tasks have an explicit diagnostic policy.
 
-Это расширение не должно менять поведение обычного `async`/`await`.
+This extension must not change ordinary `async`/`await` behavior.
 
 ## 16. Exceptions
 
-Portable bytecode хранит проверенные `ExceptionRegion`, а interpreter направляет
-`ControlCompletion` в innermost catch/finally по текущему pc. Language `throw`
-несёт исходный runtime `Value`; return, break и continue проходят через тот же
-dispatcher как отдельные completion kinds, но не становятся исключениями.
+Portable bytecode stores verified `ExceptionRegion` values, and the interpreter
+routes `ControlCompletion` to the innermost catch/finally according to the
+current PC. A language `throw` carries the original runtime `Value`; return,
+break, and continue travel through the same dispatcher as separate completion
+kinds but do not become exceptions.
 
-Runtime faults (`ReferenceError`, `TypeError`, instruction/stack limits) имеют
-typed `RuntimeError`, точный `SourceSpan`, line/UTF-16 position и stack trace.
-`ReferenceError` и `TypeError` направляются в language handlers; защитные
-instruction/stack limits остаются фатальными для запуска. Перехватываемый fault
-материализуется как ordinary Error object с own string properties `name`,
-`message`, `stack`; catch parameter получает этот object Value. Hidden map
-interpreter-а связывает Error handle со structured kind/source/frames, поэтому
-rethrow сохраняет identity и исходную metadata. Для обычного language `throw`
-catch также получает исходный `Value` без преобразования, включая object/array.
+Runtime faults (`ReferenceError`, `TypeError`, instruction/stack limits) have a
+typed `RuntimeError`, exact `SourceSpan`, line/UTF-16 position, and stack trace.
+`ReferenceError` and `TypeError` are routed to language handlers; protective
+instruction/stack limits remain fatal to a run. A catchable fault materializes as
+an ordinary Error object with own string `name`, `message`, and `stack`
+properties; a catch parameter receives that object `Value`. A hidden interpreter
+map associates an Error handle with structured kind/source/frames, so a rethrow
+preserves identity and original metadata. For an ordinary language `throw`, catch
+also receives the original `Value` without conversion, including an object/array.
 
-Error objects выделяются из отдельного bounded emergency reserve: исчерпание
-основного heap budget само может пройти catch/finally path. Instruction limit,
-stack limit, invalid bytecode и исчерпание emergency reserve остаются fatal.
-`RuntimeError::thrown_value` у uncaught fault/throw получает тот же anchored
-handle, который наблюдал бы language handler.
+Error objects are allocated from a separate bounded emergency reserve: exhaustion
+of the main heap budget can itself follow the catch/finally path. The instruction
+limit, stack limit, invalid bytecode, and exhaustion of the emergency reserve
+remain fatal. `RuntimeError::thrown_value` on an uncaught fault/throw receives the
+same anchored handle a language handler would observe.
 
-В целевой JIT-модели `ThreadState` содержит pending exception, а compiled code
-создаёт exception edges к landing/deopt blocks.
+In the target JIT model, `ThreadState` contains a pending exception and compiled
+code creates exception edges to landing/deopt blocks.
 
-Правила:
+Rules:
 
-- language throw не реализуется C++ throw через JIT frames;
-- runtime helper сообщает ошибку отдельным tagged status/completion, никогда не
-  подменяя её специальным runtime `Value`;
-- interpreter ищет handler по bytecode pc и validated exception regions;
-- optimized code либо переходит в локальный handler, либо deopt-ится с точным
-  inline stack;
-- при переходе к tracing GC текущий arena Error object станет обычным
-  GC-managed value без изменения language shape;
-- stack trace строится из PC/source и inline-frame metadata;
-- rejection async function сохраняет исходный cause/stack policy.
+- a language throw is not implemented as a C++ throw through JIT frames;
+- a runtime helper reports an error through a separate tagged status/completion,
+  never by substituting a special runtime `Value`;
+- the interpreter finds a handler by bytecode PC and validated exception regions;
+- optimized code either jumps to a local handler or deopts with an exact inline
+  stack;
+- on transition to tracing GC, the current arena Error object becomes an ordinary
+  GC-managed value without changing language shape;
+- a stack trace is built from PC/source and inline-frame metadata;
+- rejection of an async function preserves original cause/stack policy.
 
-Win64 unwind metadata всё равно обязательно для profiler, debugger, crash
-handling и корректного unwinding host frames.
+Win64 unwind metadata remains mandatory for profilers, debuggers, crash handling,
+and correct unwinding of host frames.
 
-## 17. Embedding и FFI
+## 17. Embedding and FFI
 
-Embedding API должен оперировать:
+The embedding API must operate on:
 
-- `Runtime` — общий scheduler/code services;
-- `Isolate` — независимый language world;
+- `Runtime` — shared scheduler/code services;
+- `Isolate` — an independent language world;
 - `Context` — globals/capabilities;
 - `HandleScope`;
-- `Local<T>` и `Persistent<T>`;
-- compile/evaluate/call results без C++ exception по умолчанию.
+- `Local<T>` and `Persistent<T>`;
+- compile/evaluate/call results without C++ exceptions by default.
 
-FFI boundary всегда считается dynamic boundary:
+The FFI boundary is always a dynamic boundary:
 
-- arguments проверяются или конвертируются;
-- callbacks входят через generic entry trampoline;
-- host не хранит raw HeapRef;
-- неблокирующий host call публикует Promise/continuation;
-- синхронный blocking call разрешён только в pinned blocking isolate/worker либо
-  запрещён политикой;
-- capability object явно ограничивает filesystem/network/process access.
+- arguments are checked or converted;
+- callbacks enter through the generic-entry trampoline;
+- the host does not retain a raw HeapRef;
+- a non-blocking host call publishes a Promise/continuation;
+- a synchronous blocking call is allowed only in a pinned blocking isolate/worker
+  or is forbidden by policy;
+- a capability object explicitly bounds filesystem/network/process access.
 
-Прозрачно отправить синхронный FFI call в pool и продолжить тот же native stack
-нельзя без fibers или полной materialization continuation. Основной shared
-scheduler принимает blocking операции только через async host API.
+A synchronous FFI call cannot be transparently sent to a pool while the same
+native stack continues without fibers or full continuation materialization. The
+shared scheduler accepts blocking operations only through an async host API.
 
-Нельзя выполнять GC или user callback, пока host удерживает незафиксированный
-pointer во внутренность movable object.
+GC or a user callback must not run while the host holds an unfixed pointer into a
+movable object.
 
 ## 18. Scheduler
 
-Runtime содержит:
+The runtime contains:
 
 - N CPU worker threads;
-- один IO reactor thread или интеграцию с host loop;
-- optional blocking-call pool;
+- one I/O reactor thread or integration with a host loop;
+- an optional blocking-call pool;
 - global injection queue;
 - per-worker work-stealing deque;
 - timer service;
-- compile workers с более низким приоритетом.
+- lower-priority compilation workers.
 
-Scheduling unit — runnable isolate continuation. Приоритеты компиляции не должны
-вытеснять latency-sensitive microtasks.
+The scheduling unit is a runnable isolate continuation. Compilation priorities
+must not displace latency-sensitive microtasks.
 
-Длинный CPU-код получает cooperative budget polls в function prologue, loop
-backedges и interpreter dispatch. По исчерпании бюджета interpreter сохраняет
-`pc` и возвращает isolate scheduler-у. JIT использует yield map либо deopt в
-resumable interpreter frame. Runtime helper обязан быть коротким. В ограниченный
-blocking pool с backpressure отправляются только async host jobs, которые
-возвращают completion; синхронный вызов требует pinned dedicated worker.
+Long CPU work receives cooperative budget polls in a function prologue, at loop
+backedges, and in interpreter dispatch. When the budget is exhausted, the
+interpreter retains `pc` and returns the isolate to the scheduler. The JIT uses a
+yield map or deopts into a resumable interpreter frame. A runtime helper must be
+short. Only async host jobs that return a completion enter the bounded
+backpressure-enabled blocking pool; a synchronous call requires a pinned
+dedicated worker.
 
-Состояние разделяется на:
+State is divided into:
 
-- непереносимый `WorkerThreadState`: OS thread, native stack, platform TLS;
-- переносимый `ExecutionState` isolate: VM stack, handles, pending exception,
-  async context и safepoint/interrupt state.
+- non-transferable `WorkerThreadState`: OS thread, native stack, platform TLS;
+- transferable isolate `ExecutionState`: VM stack, handles, pending exception,
+  async context, and safepoint/interrupt state.
 
-Для воспроизводимых тестов предоставляется deterministic single-thread
-scheduler с виртуальным временем.
+For reproducible tests, a deterministic single-thread scheduler with virtual time
+is provided.
 
-## 19. Compilation и code cache
+
+## 19. Compilation and code cache
 
 ### 19.1 Compilation jobs
 
-`CompileJob` содержит immutable:
+A `CompileJob` contains immutable:
 
-- FunctionId и bytecode version;
-- snapshot feedback;
+- FunctionId and bytecode version;
+- feedback snapshot;
 - target tier;
 - CPU feature set;
 - dependency candidates;
 - cancellation/generation token.
 
-Перед публикацией runtime повторно проверяет generation и dependencies. Устаревший
-job уничтожается без изменения EntryCell.
-Feedback snapshot содержит только копии и стабильные ids, но не raw/HeapRef
-pointers. Создание traced CodeRoots, разрешение ids и entry publication
-выполняет owner isolate после safepoint validation.
+Before publication, the runtime revalidates generation and dependencies. A stale
+job is destroyed without changing the EntryCell. A feedback snapshot contains only
+copies and stable IDs, not raw/HeapRef pointers. Creation of traced CodeRoots,
+resolution of IDs, and entry publication are performed by the owner isolate after
+safepoint validation.
 
 ### 19.2 Reclamation
 
-CodeObject после замены переходит в Retired. Освобождение разрешено, когда:
+After replacement, a CodeObject enters Retired. Reclamation is allowed when:
 
-- все mutator threads прошли safepoint epoch;
-- ни один active frame/return address не указывает в code range;
-- profiler/debugger не удерживает metadata handle;
-- background symbolization завершена.
+- all mutator threads have passed the safepoint epoch;
+- no active frame/return address points into the code range;
+- a profiler/debugger retains no metadata handle;
+- background symbolization is finished.
 
-`shared_ptr` pin на каждый JIT-вызов не используется в hot path.
+A `shared_ptr` pin on every JIT call is not used on the hot path.
 
 ### 19.3 Persistent cache
 
-Первая версия кэширует только bytecode. Persistent native cache допускается
-после стабилизации:
+The first version caches bytecode only. A persistent native cache is allowed
+after stabilizing:
 
 - CodeObject format;
 - relocations;
@@ -1505,122 +1525,123 @@ CodeObject после замены переходит в Retired. Освобож
 - security policy;
 - dependency validation.
 
-Промах или ошибка native cache всегда безопасно откатывается к bytecode.
+A native-cache miss or error always safely falls back to bytecode.
 
-## 20. Debugging и observability
+## 20. Debugging and observability
 
-Каждая instruction/IR node/PC при необходимости связана с:
+Every instruction/IR node/PC is associated when necessary with:
 
 - SourceId;
 - UTF-16 source span;
 - FunctionId;
 - inline call chain;
-- bytecode pc;
-- tier и CodeObjectId.
+- bytecode PC;
+- tier and CodeObjectId.
 
-Runtime предоставляет:
+The runtime provides:
 
 - TypeScript stack traces;
 - sampling profiler;
-- события tier-up/deopt/OSR/IC transition;
+- tier-up/deopt/OSR/IC-transition events;
 - GC pause/allocation metrics;
 - async causal links;
 - scheduler/actor tracing;
-- JIT disassembly в debug build;
-- deterministic event log для тестов.
+- JIT disassembly in a debug build;
+- deterministic event log for tests.
 
-В portable slice каждая bytecode instruction уже несёт byte `SourceSpan`.
-`RuntimeError` сохраняет этот span, вычисленную line/UTF-16 column и frames с
-function name/call-site position. Поэтому TDZ `ReferenceError`, ошибки вызова и
-uncaught throw форматируются без зависимости от machine backend.
+In the portable slice, every bytecode instruction already carries a byte
+`SourceSpan`. `RuntimeError` retains that span, the computed line/UTF-16 column,
+and frames with function name/call-site position. Thus a TDZ `ReferenceError`,
+call errors, and an uncaught throw are formatted without a dependency on the
+machine backend.
 
-Deopt reason и invalidation reason имеют стабильные enum identifiers, а не
-только строки.
+Deopt and invalidation reasons have stable enum identifiers, not only strings.
 
-## 21. Безопасность
+## 21. Security
 
-- W^X обязателен, RWX запрещён.
-- JIT никогда не исполняет непроверенный bytecode.
-- Размеры code/heap/stack/module graph ограничиваются configuration quotas.
-- Arithmetic адресов и relocation проверяется на overflow/range.
-- Indirect targets проходят platform policy CFG/CET.
-- Generated stack frames имеют unwind metadata.
-- Background compiler не получает mutable pointers в isolate heap.
-- Host capabilities deny-by-default.
-- Нативный sandbox для недоверенного кода требует process boundary.
-- Fuzzing frontend, verifier, bytecode interpreter, decoder и deopt metadata
-  является release gate.
+- W^X is mandatory; RWX is forbidden.
+- The JIT never executes unverified bytecode.
+- Code/heap/stack/module-graph sizes are bounded by configuration quotas.
+- Address arithmetic and relocation are checked for overflow/range.
+- Indirect targets obey platform CFG/CET policy.
+- Generated stack frames have unwind metadata.
+- A background compiler receives no mutable pointers into an isolate heap.
+- Host capabilities are deny-by-default.
+- A native sandbox for untrusted code requires a process boundary.
+- Fuzzing of the frontend, verifier, bytecode interpreter, decoder, and deopt
+  metadata is a release gate.
 
-## 22. Тестовая стратегия
+## 22. Test strategy
 
-### 22.1 Уровни
+### 22.1 Levels
 
-1. Unit tests Value bits, assembler encodings, shapes, bytecode verifier.
-2. Semantic tests каждой операции и edge cases.
-3. Cross-tier tests: interpreter, baseline и optimizing tier дают одинаковый
+1. Unit tests for Value bits, assembler encodings, shapes, and bytecode verifier.
+2. Semantic tests for every operation and edge case.
+3. Cross-tier tests: interpreter, baseline, and optimizing tier give the same
    result/exception/side effects.
-4. Differential tests относительно зафиксированного TypeScript/ECMAScript
-   oracle вне production runtime.
-5. Property-based generation корректных программ.
-6. GC stress: collection на каждой allocation/safepoint.
-7. Deopt stress: принудительный failure каждого guard.
+4. Differential tests against a pinned TypeScript/ECMAScript oracle outside the
+   production runtime.
+5. Property-based generation of valid programs.
+6. GC stress: collection at every allocation/safepoint.
+7. Deopt stress: force failure of every guard.
 8. IC stress: mono -> poly -> mega, prototype invalidation.
-9. Async ordering tests с виртуальным временем.
-10. Concurrency linearizability tests channels/atomics.
-11. Long-running soak tests code reclamation и isolate migration.
-12. Fuzzing parser, bytecode image и host boundary.
+9. Async-ordering tests with virtual time.
+10. Channel/atomics concurrency-linearizability tests.
+11. Long-running soak tests for code reclamation and isolate migration.
+12. Fuzzing of the parser, bytecode image, and host boundary.
 
-Code-lifetime stress отдельно задерживает caller после загрузки EntryVersion, но
-до jump/frame registration, одновременно retire-ит версию и проверяет, что
-hazard/epoch не допускает reclamation. Side-effect tests принудительно
-deopt-ятся до/после accessor, ToPrimitive и host callback и требуют ровно одного
-наблюдаемого вызова.
+Code-lifetime stress separately delays a caller after it loads EntryVersion but
+before jump/frame registration, concurrently retires the version, and verifies
+that hazard/epoch prevents reclamation. Side-effect tests force deopt before and
+after an accessor, ToPrimitive, and a host callback and require exactly one
+observable invocation.
 
-Для portable lexical/control slice обязательны отдельные binder/lowering,
-compiler/verifier, interpreter и E2E cases: TDZ и `typeof`, fresh block cells,
-per-iteration closures и continue/update, named self scope, catch shadowing,
-normal и abrupt finally completions, nested replacement, повреждённые exception
-regions, source spans и stack traces. Object/reference slice дополнительно
-проверяет literal evaluation order и duplicate keys, identity, holes/explicit
-undefined, canonical indices и length growth, single-evaluation compound/update,
-receiver calls/strict `this`, object throw/rethrow identity, Error object shape,
-heap quota и malformed property/allocation/receiver bytecode.
+For the portable lexical/control slice, separate binder/lowering,
+compiler/verifier, interpreter, and E2E cases are mandatory: TDZ and `typeof`,
+fresh block cells, per-iteration closures and continue/update, named self scope,
+catch shadowing, normal and abrupt finally completions, nested replacement,
+corrupt exception regions, source spans, and stack traces. The object/reference
+slice additionally checks literal evaluation order and duplicate keys, identity,
+holes/explicit undefined, canonical indices and length growth, single-evaluation
+compound/update, receiver calls/strict `this`, object throw/rethrow identity,
+Error-object shape, heap quota, and malformed property/allocation/receiver
+bytecode.
 
-### 22.2 Обязательные semantic cases `any`
+### 22.2 Required semantic `any` cases
 
-- смена Number -> String на одном call site;
-- Int32 overflow в Double;
-- NaN, Infinity и -0;
-- BigInt mixing exception;
-- object ToPrimitive с side effects;
+- Number -> String transition at one call site;
+- Int32 overflow into Double;
+- NaN, Infinity, and -0;
+- BigInt-mixing exception;
+- object ToPrimitive with side effects;
 - property addition/deletion/prototype mutation;
-- accessor, Proxy и dictionary fallback согласно выбранному scope;
-- FFI возвращает значение, противоречащее annotation;
-- deopt внутри inlined function и loop;
-- GC во время generic helper и deopt materialization.
+- accessor, Proxy, and dictionary fallback according to the selected scope;
+- FFI returns a value contradicting an annotation;
+- deopt inside an inlined function and loop;
+- GC during a generic helper and deopt materialization.
 
 ### 22.3 Performance suites
 
-Измеряются как минимум:
+At minimum, measure:
 
-- startup и first-call latency;
+- startup and first-call latency;
 - baseline/optimizing compile time;
-- monomorphic и megamorphic `any` arithmetic;
-- property/element IC hit latency;
-- numeric loops без allocation/boxing;
-- async task и Promise throughput;
-- actor message throughput/latency;
+- monomorphic and megamorphic `any` arithmetic;
+- property/element IC-hit latency;
+- numeric loops without allocation/boxing;
+- async-task and Promise throughput;
+- actor-message throughput/latency;
 - minor/major GC pause percentiles;
-- code size и retired-code memory;
-- deopt rate и причины;
+- code size and retired-code memory;
+- deopt rate and causes;
 - scheduler fairness.
 
-Результаты публикуются с median, p95/p99, warmup policy, CPU/OS/build config и
-checksum. Один benchmark run не является выводом.
+Results are published with median, p95/p99, warmup policy, CPU/OS/build
+configuration, and checksum. One benchmark run is not a conclusion.
 
-### 22.4 Build matrix portable slice
+### 22.4 Portable-slice build matrix
 
-Команды release gate не зависят от заранее сохранённых build artifacts:
+Release-gate commands do not depend on pre-existing build artifacts:
 
 ~~~powershell
 cmake -S . -B build/full -G "Visual Studio 17 2022" -A x64
@@ -1637,102 +1658,103 @@ cmake --build build/portable-wx --config Release --parallel
 ctest --test-dir build/portable-wx -C Release --output-on-failure
 ~~~
 
-На non-MSVC portable build `/WX` заменяется соответствующим warnings-as-errors
-флагом, например `-Werror`.
+For a non-MSVC portable build, `/WX` is replaced with the corresponding
+warnings-as-errors flag, for example `-Werror`.
 
-## 23. Этапы реализации
 
-### Этап 0. Machine backend foundation
+## 23. Implementation stages
 
-Статус: базовая часть реализована. Текущий результат:
+### Stage 0. Machine-backend foundation
 
-- `CodeBuffer` и собственный subset x64 encoder;
-- labels/rel32 fixups и typed entry point;
-- RW -> RX publication без RWX;
-- существующие machine tests и benchmark.
+Status: the base part is implemented. Current result:
 
-До полного gate этапа остаются:
+- `CodeBuffer` and a custom subset x64 encoder;
+- labels/rel32 fixups and a typed entry point;
+- RW -> RX publication without RWX;
+- existing machine tests and benchmark.
+
+Before the full stage gate, the following remain:
 
 - typed memory operands;
 - SSE2 scalar double;
 - indirect calls;
 - Win64 frame builder;
-- relocations и constant pools;
+- relocations and constant pools;
 - CodeObject/EntryCell prototype;
-- stack map labels;
-- stack map labels.
+- stack-map labels.
 
-Gate: assembler больше не требует `raw()` для runtime helper call.
+Gate: the assembler no longer requires `raw()` for a runtime-helper call.
 
-### Этап 1. Прямой vertical slice
+### Stage 1. Direct vertical slice
 
-Статус: реализован.
+Status: implemented.
 
-Поддержка:
+Support:
 
-- native parser небольшого TS core;
-- lexical binder, TDZ metadata, scope activations, hoisting, captures и
+- native parser for a small TS core;
+- lexical binder, TDZ metadata, scope activations, hoisting, captures, and
   const/duplicate/unknown diagnostics;
-- functions, defaults, recursion, closures, named self scope, locals и calls;
+- functions, defaults, recursion, closures, named self scope, locals, and calls;
 - fresh blocks, per-iteration classic `for`, break/continue/labels;
-- `try/catch`, `try/finally`, `try/catch/finally` и distinct completion model;
-- undefined, null, boolean, IEEE double, string и unified handle-backed
+- `try/catch`, `try/finally`, `try/catch/finally`, and a distinct completion model;
+- undefined, null, boolean, IEEE double, string, and unified handle-backed
   function/object/array values;
-- execution arena со stable handles, escaped lifetime anchors, holey arrays,
-  own/inherited properties, intrinsic prototypes, handle-only cycles и allocation quota;
-- binding/static/computed references, assignment/update single evaluation,
-  receiver calls и strict-style `this`;
-- ordinary `[[Call]]`/`[[Construct]]`, writable function prototype cycles, `new`
-  и simplified handle-identity `instanceof`;
-- ordinary classes с single inheritance: class declaration/expression, runtime
+- execution arena with stable handles, escaped lifetime anchors, holey arrays,
+  own/inherited properties, intrinsic prototypes, handle-only cycles, and an
+  allocation quota;
+- binding/static/computed references, single evaluation for assignment/update,
+  receiver calls, and strict-style `this`;
+- ordinary `[[Call]]`/`[[Construct]]`, writable function-prototype cycles, `new`,
+  and simplified handle-identity `instanceof`;
+- ordinary classes with single inheritance: class declaration/expression, runtime
   heritage, base/derived constructors, `extends null`, explicit/default `super`,
   instance/static inheritance, super properties, class TDZ/self binding,
-  FunctionFlavor/ConstructorKind/HomeObject и `new.target`;
-- arithmetic/comparison/equality с явной object-to-primitive boundary;
-- type-only erasure и runtime-identity assertions;
+  FunctionFlavor/ConstructorKind/HomeObject, and `new.target`;
+- arithmetic/comparison/equality with an explicit object-to-primitive boundary;
+- type-only erasure and runtime-identity assertions;
 - register bytecode, deterministic dump, exception regions, exceptional-CFG
-  verifier и interpreter;
-- direct `.ts -> bytecode -> result` без JavaScript;
-- source diagnostics, object-valued catchable `ReferenceError`/`TypeError`, spans
-  и stack traces.
+  verifier, and interpreter;
+- direct `.ts -> bytecode -> result` without JavaScript;
+- source diagnostics, object-valued catchable `ReferenceError`/`TypeError`,
+  spans, and stack traces.
 
-Граница Stage 1 намеренно исключает arbitrary prototype mutation, public
-Object/Array/Function constructors и builtins, descriptors, fields, parameter
+The Stage 1 boundary intentionally excludes arbitrary prototype mutation, public
+Object/Array/Function constructors and built-ins, descriptors, fields, parameter
 properties, accessors, private/computed elements, decorators/static blocks,
-abstract/declare/export classes, modules/namespaces, async/await, generators, Proxy/Symbol,
-`delete`/`in`/optional chaining, JIT, tracing GC
-и внешний JavaScript runtime. Spread/iterator semantics, object-literal methods
-и accessors не исполняются приблизительно. Colon-form non-computed `__proto__`
-также отклоняется,
-а computed/shorthand `__proto__` остаётся ordinary own property. Block-level
-function declarations используют единое
-function-scope hoisting rule и не обещают точный capture reactivated lexical
-scope. Differential suite с зафиксированным внешним oracle остаётся отдельным
-pre-release gate и не входит в production runtime dependency.
+abstract/declare/export classes, modules/namespaces, async/await, generators,
+Proxy/Symbol, `delete`/`in`/optional chaining, JIT, tracing GC, and an external
+JavaScript runtime. Spread/iterator semantics, object-literal methods, and
+accessors are not executed approximately. Colon-form non-computed `__proto__` is
+also rejected, whereas computed/shorthand `__proto__` remains an ordinary own
+property. Block-level function declarations use one function-scope-hoisting rule
+and do not promise precise capture of a reactivated lexical scope. A differential
+suite with a pinned external oracle remains a separate pre-release gate and is
+not a production-runtime dependency.
 
-Следующий рекомендуемый foundation slice: heap-backed Promise records,
-per-execution FIFO job queue, explicit suspended-frame/continuation handles,
-async function flavor, `await` с registers/lexical cells/exception regions/
-pending finally и session API `start()/run_until_idle()`. Он строится поверх
-готового synchronous frame/completion/newTarget state и не расширяет class syntax.
+The next recommended foundation slice is heap-backed Promise records, a
+per-execution FIFO job queue, explicit suspended-frame/continuation handles, an
+async-function flavor, `await` with registers/lexical cells/exception regions/
+pending finally, and a session API `start()/run_until_idle()`. It is built on the
+finished synchronous frame/completion/newTarget state and does not expand class
+syntax.
 
-### Этап 2. Dynamic core и GC
+### Stage 2. Dynamic core and GC
 
-Поддержка:
+Support:
 
-- оптимизированный 64-bit Value;
+- optimized 64-bit Value;
 - `any`;
-- optimized strings и расширенные array element kinds;
-- shapes, prototype semantics и FeedbackVector;
-- cycle-aware closure ownership и GC-managed arena/Error objects;
+- optimized strings and expanded array element kinds;
+- shapes, prototype semantics, and FeedbackVector;
+- cycle-aware closure ownership and GC-managed arena/Error objects;
 - generational GC;
 - generic runtime helpers.
 
-Gate: все dynamic edge cases корректны при GC-stress.
+Gate: every dynamic edge case is correct under GC stress.
 
-### Этап 3. Baseline и optimizing JIT
+### Stage 3. Baseline and optimizing JIT
 
-Поддержка:
+Support:
 
 - baseline compilation;
 - stable entries;
@@ -1742,39 +1764,39 @@ Gate: все dynamic edge cases корректны при GC-stress.
 - background compilation;
 - code retirement.
 
-Gate: cross-tier/deopt-stress tests проходят; monomorphic numeric loop не
-содержит boxing/allocation внутри тела.
+Gate: cross-tier/deopt-stress tests pass, and a monomorphic numeric loop has no
+boxing/allocation in its body.
 
-### Этап 4. Async
+### Stage 4. Async
 
-Поддержка:
+Support:
 
 - Promise runtime;
 - async state machines;
 - microtask ordering;
-- timers и IOCP reactor;
+- timers and IOCP reactor;
 - cancellation extension;
 - deterministic scheduler tests.
 
-Gate: async ordering и exception propagation совпадают с semantic contract.
+Gate: async ordering and exception propagation match the semantic contract.
 
-### Этап 5. Многопоточность
+### Stage 5. Multithreading
 
-Поддержка:
+Support:
 
-- worker pool и isolate migration;
+- worker pool and isolate migration;
 - spawn/channels/structured clone/transfer;
-- shared buffers и Atomics;
+- shared buffers and Atomics;
 - per-isolate GC;
 - background JIT coordination.
 
-Gate: отсутствие одновременных mutators одного isolate доказано assertions и
-stress tests; actor/atomic tests проходят под длительной нагрузкой.
+Gate: assertions and stress tests prove that one isolate has no simultaneous
+mutators; actor/atomic tests pass under sustained load.
 
-### Этап 6. Compatibility и production hardening
+### Stage 6. Compatibility and production hardening
 
-- расширение TypeScript syntax/runtime coverage;
-- modules, top-level await и dynamic import;
+- expanded TypeScript syntax/runtime coverage;
+- modules, top-level await, and dynamic import;
 - debugger/profiler;
 - concurrent old-generation GC;
 - CFG/CET/unwind hardening;
@@ -1782,9 +1804,9 @@ stress tests; actor/atomic tests проходят под длительной н
 - bytecode cache;
 - fuzz/soak/performance release gates.
 
-## 24. Первый доказательный сценарий
+## 24. First proof scenario
 
-Первый end-to-end прототип теперь исполняет:
+The first end-to-end prototype now executes:
 
 ~~~ts
 function factorial(n: number): number {
@@ -1802,64 +1824,65 @@ function prefix(text: string) {
 prefix("answer=")(); // "answer=720"
 ~~~
 
-Последовательность проверки:
+Verification sequence:
 
-1. Parser сохраняет type syntax и evaluation order.
-2. Binder разрешает recursion и строит transitive captures.
-3. Lowering стирает annotations/assertions и допускает только runtime subset.
-4. Compiler выпускает closure/default/call/control-flow instructions со spans.
-5. Verifier доказывает безопасность image.
-6. Interpreter получает `720`, сохраняет capture `text` и возвращает строку.
+1. The parser preserves type syntax and evaluation order.
+2. The binder resolves recursion and creates transitive captures.
+3. Lowering erases annotations/assertions and admits only the runtime subset.
+4. The compiler emits closure/default/call/control-flow instructions with spans.
+5. The verifier proves image safety.
+6. The interpreter produces `720`, preserves capture `text`, and returns the
+   string.
 
-Следующий доказательный сценарий для JIT — специализировать dynamic `add(a, b)`
-для Number, затем безопасно deopt-нуться на String без расхождения с interpreter.
+The next proof scenario for the JIT is to specialize dynamic `add(a, b)` for
+Number, then safely deopt on String without diverging from the interpreter.
 
-## 25. Критерии архитектурной готовности
+## 25. Architecture-readiness criteria
 
-Архитектура считается подтверждённой, когда:
+The architecture is considered validated when:
 
-- ни один production path не генерирует и не исполняет JavaScript;
-- interpreter является полным fallback для всех поддержанных операций;
-- JIT не меняет наблюдаемую семантику;
-- каждый speculative assumption имеет guard и корректный deopt;
-- каждый allocating JIT point имеет stack map;
-- опубликованный код соблюдает W^X;
-- tier replacement не использует shared_ptr/lock в каждом hot call;
-- один isolate никогда не имеет двух mutators;
-- async continuation всегда возвращается в правильный isolate;
-- shared memory не содержит movable HeapRefs;
-- differential, GC-stress, deopt-stress и concurrency tests являются зелёными;
-- ограничения совместимости задокументированы как feature matrix.
+- no production path generates or executes JavaScript;
+- the interpreter is a complete fallback for every supported operation;
+- the JIT does not change observable semantics;
+- every speculative assumption has a guard and correct deopt;
+- every allocating JIT point has a stack map;
+- published code obeys W^X;
+- tier replacement uses no shared_ptr/lock on every hot call;
+- one isolate never has two mutators;
+- an async continuation always returns to the correct isolate;
+- shared memory contains no movable HeapRefs;
+- differential, GC-stress, deopt-stress, and concurrency tests are green;
+- compatibility limits are documented as a feature matrix.
 
-## 26. Основные риски
+## 26. Main risks
 
-| Риск | Последствие | Снижение |
+| Risk | Consequence | Mitigation |
 |---|---|---|
-| Полный TypeScript frontend слишком велик | долгий путь до runtime | vertical subsets, compatibility matrix |
-| Ошибка NaN-boxing/pointer assumptions | corruption/security | heap cage, validation, debug representation |
-| Deopt metadata неполна | неверное состояние | FrameState verifier, deopt-everywhere tests |
-| GC/JIT рассогласованы | use-after-free | precise stack maps, safepoint assertions |
-| Мегаморфный `any` | низкая скорость | PIC/global cache/generic stub, честные метрики |
-| Prototype/shape invalidation | неверная оптимизация | immutable shapes, epochs, dependency tokens |
-| Shared object concurrency | гонки и сложный GC | isolates + shared buffers only |
-| Async starvation | высокая tail latency | fairness budget, tracing, structured concurrency |
-| Compile overhead выше выигрыша | регрессия | tier budgets, profiling, cancellation |
-| Page-per-function memory waste | рост RSS | CodeObject chunks/slabs |
+| Complete TypeScript frontend is too large | long path to runtime | vertical subsets, compatibility matrix |
+| NaN-boxing/pointer-assumption error | corruption/security | heap cage, validation, debug representation |
+| Incomplete deopt metadata | incorrect state | FrameState verifier, deopt-everywhere tests |
+| GC/JIT mismatch | use-after-free | precise stack maps, safepoint assertions |
+| Megamorphic `any` | poor speed | PIC/global cache/generic stub, honest metrics |
+| Prototype/shape invalidation | incorrect optimization | immutable shapes, epochs, dependency tokens |
+| Shared-object concurrency | races and complex GC | isolates + shared buffers only |
+| Async starvation | high tail latency | fairness budget, tracing, structured concurrency |
+| Compilation overhead exceeds benefit | regression | tier budgets, profiling, cancellation |
+| Page-per-function memory waste | RSS growth | CodeObject chunks/slabs |
 
-## 27. Нерешённые решения
+## 27. Unresolved decisions
 
-До стабилизации публичного runtime ABI необходимо отдельно принять ADR:
+Before stabilizing the public runtime ABI, separate ADRs must decide:
 
-1. Точный 64-bit Value layout и heap cage strategy.
-2. Feature matrix TypeScript/ECMAScript первой совместимой версии.
-3. Политика `eval`, `Proxy` и legacy decorators.
-4. Семантика non-atomic shared-buffer access.
-5. Формат bytecode и versioning.
+1. The exact 64-bit Value layout and heap-cage strategy.
+2. The TypeScript/ECMAScript feature matrix of the first compatible version.
+3. Policy for `eval`, `Proxy`, and legacy decorators.
+4. Semantics of non-atomic shared-buffer access.
+5. Bytecode format and versioning.
 6. Internal fast-call ABI.
-7. Old-generation GC: mark-sweep или ранняя compaction.
-8. Допустимость sharing immutable native code между isolates.
-9. Persistent cache trust/signing policy.
-10. Public actor/cancellation API без нового синтаксиса языка.
+7. Old-generation GC: mark-sweep or early compaction.
+8. Whether immutable native code may be shared between isolates.
+9. Persistent-cache trust/signing policy.
+10. Public actor/cancellation API without new language syntax.
 
-Эти решения не блокируют Этапы 0–1, но не должны приниматься неявно внутри
-частных реализаций.
+These decisions do not block Stages 0–1, but they must not be made implicitly in
+private implementations.
