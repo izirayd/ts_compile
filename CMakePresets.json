@@ -1,0 +1,42 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "debug-o1",
+      "displayName": "Windows x64, debug symbols, O1",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/debug-o1",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_DEBUG": "/D_DEBUG /O1 /Ob1 /Zi",
+        "TSC_MACHINE_BUILD_EXAMPLE": "ON",
+        "TSC_MACHINE_BUILD_TESTS": "ON",
+        "TSC_MACHINE_BUILD_BENCHMARKS": "ON",
+        "TSC_VM_BUILD_EXAMPLE": "ON",
+        "TSC_VM_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug-o1",
+      "configurePreset": "debug-o1",
+      "configuration": "Debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "debug-o1",
+      "configurePreset": "debug-o1",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

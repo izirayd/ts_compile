@@ -1,0 +1,1355 @@
+  Продолжи разработку проекта в S:\ts_compile.
+
+  Текущее состояние:
+
+  - работает portable pipeline TypeScript source -> parser -> binder -> lowering
+    -> verified register bytecode -> interpreter -> runtime Value;
+  - публичная one-shot точка входа — tsc::vm::Engine::execute;
+  - ordinary functions, class constructors и methods являются unified heap-backed
+    function objects со stable handle identity;
+  - имеются explicit FunctionFlavor и независимый ConstructorKind;
+  - полностью работает single inheritance:
+    - runtime heritage evaluation;
+    - base/derived constructors;
+    - explicit/default super();
+    - super properties;
+    - instance/static inheritance;
+    - extends null;
+    - new.target;
+    - HomeObject;
+    - derived this state;
+  - closures, lexical cells, loops, try/catch/finally, completion kinds и arrays
+    работают;
+  - execution arena bounded, внутренний граф handle-only, escaped Values удерживают
+    lifetime anchor;
+  - Debug/Release, portable /WX, полный CTest и Windows x64 backend проходят;
+  - текущая граница описана в docs/RUNTIME_SUBSET.md.
+
+  Задача следующей крупной итерации:
+
+  реализовать цельный persistent embedding/native-binding/async vertical slice:
+
+  1. долгоживущий execution session;
+  2. вызов TS functions/classes/methods из C++;
+  3. вызов C++ functions/classes/methods из TS;
+  4. декларативное описание целого C++ class API;
+  5. deterministic generation runtime manifest и .d.ts;
+  6. unified bytecode/native [[Call]] и [[Construct]];
+  7. native object payload с корректной identity и ownership;
+  8. Promise runtime и FIFO microtask queue;
+  9. async functions/methods и await;
+  10. thread-safe native async completion bridge;
+  11. минимальная реально работающая core async library:
+      Promise, queueMicrotask, setTimeout/clearTimeout и injectable console;
+  12. mandatory C++/TS integration test, совмещающий native class inheritance,
+      super, new.target, async/await и обратный вызов TS из C++.
+
+  Не останавливаться после интерфейсов, TODO, skeleton либо частичного milestone.
+  Все перечисленные части должны быть реализованы, протестированы, документированы
+  и проведены через полный build matrix.
+
+  Не реализовывать это через второй JavaScript engine, source rewrite, generated TS
+  wrapper source или отдельную observable native class identity.
+
+  1. Persistent execution architecture
+
+  Заменить внутреннюю one-shot модель на реально работающую иерархию либо
+  эквивалентную компактную модель:
+
+  ```text
+  Runtime
+    -> Isolate
+        -> Context
+            -> ExecutionSession
+
+  Точные имена могут отличаться, но ответственности должны быть разделены явно:
+
+  Runtime:
+
+  - immutable/shared compiler services;
+  - native library descriptors;
+  - создание isolates;
+  - не содержит language heap Values.
+
+  Isolate:
+
+  - ровно один heap;
+  - один mutator thread в каждый момент времени;
+  - owner-thread identity;
+  - session/job/continuation budgets;
+  - generation-safe identity;
+  - никакого одновременного выполнения двумя threads.
+
+  Context:
+
+  - globals и lexical root;
+  - установленные native libraries/capabilities;
+  - transactionally published host bindings;
+  - один heap своего Isolate.
+
+  ExecutionSession:
+
+  - instantiated bytecode module;
+  - active/suspended frames;
+  - current invocation;
+  - FIFO microtask queue;
+  - pending native resolver table;
+  - external completion inbox;
+  - error identity metadata;
+  - cumulative instruction/resource accounting.
+
+  Сохранить совместимость:
+
+  Engine::execute(source, file_name)
+
+  должен быть convenience-wrapper над созданием временного Runtime/Isolate/Context,
+  start/evaluate/run_until_idle и возвращать прежний ExecuteResult для полностью
+  синхронного кода.
+
+  Добавить public API, например:
+
+  StartResult Engine::start(
+      std::string source,
+      std::string file_name = "<input>.ts",
+      ContextOptions options = {}) const;
+
+  class ExecutionSession {
+  public:
+      Result<Value> evaluate();
+      Result<Value> get_global(std::string_view name);
+
+      Result<Value> call(
+          const Value& function,
+          const Value& receiver,
+          std::span<const Value> arguments);
+
+      Result<Value> construct(
+          const Value& constructor,
+          std::span<const Value> arguments,
+          std::optional<Value> new_target = std::nullopt);
+
+      Result<Value> get(
+          const Value& object,
+          std::string_view property);
+
+      Result<void> set(
+          const Value& object,
+          std::string_view property,
+          const Value& value);
+
+      RunResult run_until_idle(RunBudget budget = {});
+      bool has_runnable_work() const;
+      bool has_external_work() const;
+      PromiseSnapshot inspect_promise(const Value&) const;
+  };
+
+  Допустим эквивалентный API.
+
+  Требования:
+
+  - C++ call/construct проходят через тот же dispatcher, frames, this/newTarget,
+    exception regions и budgets, что и TS bytecode;
+
+  - запрещено создавать новый interpreter/heap для вызова escaped closure;
+  - функции и объекты из другого isolate/session отвергаются;
+  - TS throw возвращается как structured Result с исходным thrown Value;
+  - catchable TS error не превращается в C++ exception по умолчанию;
+  - exact stack trace включает embedding/native boundaries;
+  - direct C++ construct поддерживает explicit newTarget;
+  - get/set используют настоящие property primitives, а не own-only debug helpers;
+  - pending external work не уничтожается молча one-shot execute;
+  - если one-shot execute встречает незавершённую external operation, он возвращает
+    stable error с указанием использовать ExecutionSession.
+
+  2. Handle API
+
+  Добавить forward-compatible embedding handles:
+
+  HandleScope
+  Local<Value>
+  Persistent<Value>
+
+  Требования:
+
+  - Local действителен только внутри scope/invocation;
+  - Persistent удерживает isolate root и может использоваться между run calls;
+  - уничтожение Persistent освобождает root;
+  - cross-isolate Persistent запрещён;
+  - callback arguments и temporary strings не могут сохраняться после callback;
+  - runtime::Value сохранить для обратной совместимости, но не считать его будущим
+    moving-GC API;
+
+  - никакой public mutable Heap access;
+  - никакого raw HeapRef либо object address в host API;
+  - resource limits учитывают persistent roots;
+  - stale handle/generation отвергается детерминированно.
+
+  3. Unified callable dispatcher
+
+  Сейчас interpreter dispatch принимает только private BytecodeClosure. Заменить это
+  на единый VM-level dispatcher, поддерживающий как bytecode, так и native call
+  targets.
+
+  Heap function handle остаётся единственной language-visible identity:
+
+  Value(function handle)
+    -> heap function entry
+        -> callable payload
+            -> BytecodeCallable
+            либо NativeCallable
+
+  NativeCallable хранит:
+
+  - NativeBindingId;
+  - generation/schema identity;
+  - pin установленной native library;
+  - callback metadata;
+  - debug name;
+  - call/construct policy.
+
+  Callback pointer не должен попадать:
+
+  - в runtime Value;
+  - в bytecode;
+  - в serialized/deterministic module dump;
+  - в frame continuation;
+  - в host binding operand.
+
+  Расширить verifier-visible function model без переиспользования старых значений,
+  например:
+
+  FunctionFlavor:
+      ordinary_constructor
+      ordinary_callable
+      class_constructor
+      method
+      async_function
+      async_method
+      script
+
+  ConstructorKind:
+      none
+      base
+      derived
+
+  Инварианты:
+
+  - ordinary_constructor:
+      - ConstructorKind::base;
+      - callable и constructable;
+      - initial writable prototype;
+
+  - ordinary_callable:
+      - ConstructorKind::none;
+      - callable, non-constructable;
+      - нет own prototype;
+      - нет HomeObject;
+
+  - class_constructor:
+      - ConstructorKind::base либо derived;
+      - constructable;
+      - bare call запрещён;
+      - non-writable prototype;
+
+  - method:
+      - ConstructorKind::none;
+      - callable, non-constructable;
+      - required HomeObject;
+
+  - async_function:
+      - ConstructorKind::none;
+      - callable, non-constructable;
+      - нет own prototype/HomeObject;
+
+  - async_method:
+      - ConstructorKind::none;
+      - callable, non-constructable;
+      - required HomeObject;
+
+  - script:
+      - ConstructorKind::none;
+      - не является language heap function.
+
+  Не определять bytecode/native либо async behavior по имени, AST spelling,
+  prototype presence или callback type.
+
+  Native free function должна использовать ordinary_callable. Не маскировать её как
+  method либо ordinary constructable function.
+
+  4. Native binding registry и linking
+
+  Добавить immutable BindingRegistry/LibraryDescriptor и CompileEnvironment.
+
+  Binder должен видеть только явно установленные host names. Не считать произвольный
+  identifier native binding.
+
+  Каждый compiled module хранит deterministic required-bindings manifest:
+
+  required binding:
+      stable library id
+      stable binding id
+      visible name/path
+      binding kind
+      schema version/hash
+
+  Допустима verified instruction:
+
+  load_host_binding rDestination, binding_index=N
+
+  либо эквивалентная инициализация immutable root slots.
+
+  Требования:
+
+  - verifier проверяет binding index/kind/register role;
+  - module не содержит raw function pointer либо heap handle;
+  - binding IDs стабильны для одного manifest;
+  - schema/hash mismatch даёт link error до первого dispatch;
+  - отсутствующая library/export даёт один stable link diagnostic;
+  - native library installation выполняется transactionally;
+  - namespace/global публикуется только после создания всех functions/classes,
+    prototypes, methods и properties;
+
+  - failure/low allocation не оставляет частично видимый namespace;
+  - binding registry нельзя менять во время active invocation;
+  - capability registration deny-by-default;
+  - TS source не может самостоятельно загрузить произвольную DLL.
+
+  В этой итерации не требуется общий ES module loader. Native libraries можно
+  публиковать как immutable global namespace:
+
+  NativeDemo.Counter
+  NativeDemo.sum(1, 2)
+
+  Generator должен выдавать соответствующее declare namespace NativeDemo.
+  Архитектура manifest должна позволять позже подключить тот же descriptor через
+  import ... from "tsvm:..." без изменения native class identity.
+
+  5. Native callback ABI
+
+  Реализовать явный callback contract, например:
+
+  struct NativeCallContext {
+      Context& context();
+      Local<Value> receiver() const;
+      Local<Value> new_target() const;
+      std::span<const Local<Value>> arguments() const;
+      SourceSpan call_span() const;
+
+      Result<Local<Value>> call(
+          Local<Value> function,
+          Local<Value> receiver,
+          std::span<const Local<Value>> arguments);
+
+      Result<Local<Value>> construct(...);
+
+      NativeResult throw_value(Local<Value>);
+      NativeResult type_error(std::string);
+      NativeResult range_error(std::string);
+  };
+
+  using NativeCallback =
+      NativeResult (*)(NativeCallContext&, void* user_data);
+
+  Точный C++ API определяет реализация.
+
+  NativeResult обязан различать:
+
+  Return(Value)
+  Throw(existing Value)
+  HostFault
+
+  Требования:
+
+  - TS exception при native -> TS reentry сохраняет thrown Value identity;
+  - configured std::exception преобразуется в catchable Error/NativeError;
+  - неизвестное C++ exception не пересекает ABI и даёт sanitized host fault;
+  - штатные binding callbacks используют Result, а не C++ throw;
+  - argument conversion error является catchable TypeError на exact TS call span;
+  - native stack frame содержит library/function name;
+  - callback не получает raw CallFrame/std::vector element pointer;
+  - interpreter не удерживает CallFrame& через callback;
+  - frame после callback находится повторно по stable index/generation;
+  - native callback может выполнить bounded same-thread reentry в TS;
+  - recursive reentry делит общий call-depth/instruction budget;
+  - direct cross-thread call запрещён;
+  - recursive_mutex не считается thread-safety model.
+
+  6. Declarative C++ binding DSL
+
+  Реализовать удобный template DSL как единый источник истины, например:
+
+  TSVM_LIBRARY(native_demo, library) {
+      library.function<&native_sum>(
+          "sum",
+          tsc::binding::args("left", "right"));
+
+      library.async_function<&native_later>(
+          "later",
+          tsc::binding::args("value"));
+
+      library.class_<NativeCounter>("Counter")
+          .constructor<double>(
+              tsc::binding::args("start"))
+          .property<&NativeCounter::value,
+                    &NativeCounter::set_value>("value")
+          .method<&NativeCounter::add>(
+              "add",
+              tsc::binding::args("delta"))
+          .static_method<&NativeCounter::twice>(
+              "twice",
+              tsc::binding::args("value"));
+  }
+
+  Допустим fluent API без macro.
+
+  C++20 не предоставляет произвольную reflection членов класса, поэтому список
+  экспортируемых членов указывается явно. Template layer должна автоматически
+  выводить:
+
+  - C++ parameter/return types;
+  - required arity;
+  - const/noexcept/member/static category;
+  - conversion thunks;
+  - method receiver type;
+  - TS type names для поддержанного mapping.
+
+  Descriptor должен хранить:
+
+  - library/class/function names;
+  - stable IDs;
+  - overload signatures;
+  - parameter names;
+  - optional/default/nullability metadata;
+  - sync/async category;
+  - ownership policy;
+  - native base/type relationships;
+  - property writability;
+  - documentation string;
+  - schema version.
+
+  Не использовать preprocessor для генерации TS source wrappers.
+
+  7. Deterministic bindgen и declarations
+
+  Добавить build-time tool/CMake integration, например tsvm_bindgen, который из
+  того же descriptor source генерирует:
+
+  - deterministic *.generated.d.ts;
+  - deterministic machine-readable manifest;
+  - schema/ABI hash;
+  - при необходимости generated typed thunk registration source;
+  - dependency file для корректного incremental build.
+
+  Пример generated declaration:
+
+  declare namespace NativeDemo {
+      function sum(left: number, right: number): number;
+      function later(value: number): Promise<number>;
+
+      class Counter {
+          constructor(start: number);
+          value: number;
+          add(delta: number): this;
+          static twice(value: number): number;
+      }
+  }
+
+  Требования:
+
+  - одинаковый input даёт byte-for-byte одинаковый output;
+  - deterministic ordering не зависит от pointer/address/link order;
+  - duplicate names/signatures дают build-time error;
+  - unsupported C++ type даёт compile-time либо bindgen diagnostic;
+  - runtime manifest и .d.ts имеют одинаковый schema hash;
+  - checked-in golden tests;
+  - не заявлять APIs, отсутствующие в runtime;
+  - declarations не участвуют в runtime identity;
+  - no Clang/LLVM dependency в portable core;
+  - optional annotated-header frontend можно оставить будущей работой, но не создавать
+    его skeleton сейчас.
+
+  8. Type conversion model
+
+  Реализовать typed converters как единственный путь template thunks.
+
+  Минимальный mapping:
+
+  bool                      <-> boolean
+  float/double              <-> number
+  bounded signed/unsigned   <-> number с exact range checks
+  std::string               <-> string copy
+  std::string_view          -> callback-local view, не escapable
+  std::optional<T>          <-> T | undefined
+  explicit Nullable<T>      <-> T | null
+  std::vector<T>            <-> copied T[]
+  runtime/Local Value       <-> exact Value
+  shared_ptr<bound T>       <-> native-backed object
+  bound T& return           <-> receiver/same wrapper при корректной identity
+  void                      -> undefined
+
+  Требования:
+
+  - int64_t/uint64_t не преобразовывать молча в lossy number;
+  - до bigint support такие типы требуют explicit safe-integer policy либо diagnostic;
+  - null и undefined различаются;
+  - string_view не может пережить callback;
+  - arbitrary object-to-C++ conversion запрещён;
+  - не вызывать valueOf/user functions во время overload probing;
+  - foreign-isolate object отвергается;
+  - wrong native brand даёт catchable TypeError;
+  - conversion failures не оставляют частично созданный payload.
+
+  Overloads:
+
+  1. отфильтровать по arity;
+  2. выполнить side-effect-free tag/range probes;
+  3. выбрать единственный наиболее специфичный overload;
+  4. ambiguity/no match -> deterministic TypeError со списком signatures.
+
+  Запрещено выбирать первый overload по registration order.
+
+  9. Native class/function object layout
+
+  Native class должна использовать существующую class function-object модель:
+
+  C function entry
+  ├─ FunctionFlavor::class_constructor
+  ├─ ConstructorKind::base или derived
+  ├─ [[Prototype]]
+  ├─ non-writable own prototype
+  ├─ C.prototype
+  │   ├─ constructor = C
+  │   ├─ instance native methods
+  │   └─ native property accessors
+  └─ static native methods/properties
+
+  Instance/static methods:
+
+  - являются heap function objects;
+  - instance HomeObject = C.prototype;
+  - static HomeObject = C;
+  - FunctionFlavor::method;
+  - ConstructorKind::none;
+  - callable, non-constructable;
+  - нет own prototype.
+
+  TS subclassing native class обязательно работает:
+
+  class Derived extends NativeDemo.Counter {
+      constructor(value: number) {
+          super(value);
+      }
+
+      add(value: number) {
+          super.add(value * 2);
+          return this;
+      }
+  }
+
+  При new Derived(4) native base constructor получает newTarget === Derived,
+  а receiver наследует Derived.prototype.
+
+  Не создавать отдельный proxy/wrapper class.
+
+  10. Native payload and ownership
+
+  Обычный TS object handle должен получить internal, не observable slot:
+
+  ExternalPayload:
+      NativeTypeId
+      ownership policy
+      generation-safe payload registry handle
+      optional base/upcast metadata
+
+  Не добавлять новый language-visible Value kind только ради native object.
+
+  Поддержать ownership:
+
+  - owned:
+      - VM/runtime владеет объектом;
+      - destruction ровно один раз;
+
+  - shared:
+      - хранит erased shared ownership block;
+      - одинаковый shared_ptr/control block повторно возвращает тот же TS wrapper через
+        weak identity cache;
+
+  - borrowed:
+      - только вместе с explicit owner/liveness token и generation;
+      - expired borrowed object даёт catchable TypeError;
+
+  - naked untracked raw pointer запрещён.
+
+  Требования:
+
+  - payload handle, а не raw pointer, хранится в heap entry;
+  - C++ registry может владеть native address/control block, но он не попадает в
+    Values/bytecode/continuations;
+
+  - destructor/finalizer выполняется на isolate safe point;
+  - destructor не вызывает TS и не бросает;
+  - method receiver unwrap поддерживает TS-derived object;
+  - explicit native base-brand/upcast relation допускается;
+  - visible TS inheritance остаётся single;
+  - C++ multiple inheritance не становится TS multiple inheritance;
+  - запретить strong cycle Heap -> payload -> Persistent того же Heap;
+  - если traceable host edge ещё отсутствует, разрешать только weak/externally owned
+    обратную ссылку;
+
+  - library unload невозможен, пока существуют native functions, payloads либо async
+    completion tokens этой library.
+
+  11. Internal accessor descriptors
+
+  Для настоящих C++ properties расширить internal property model:
+
+  PropertyDescriptor:
+      Data {value, writable}
+      NativeAccessor {getter function handle, optional setter function handle}
+
+  Source-level TS accessor declarations и public descriptor API пока не добавлять.
+
+  Get/Set должны быть receiver-aware:
+
+  - getter вызывается с исходным receiver;
+  - setter вызывается с исходным receiver и value;
+  - inherited accessor использует derived receiver;
+  - read-only property assignment даёт TypeError;
+  - exception getter/setter проходит обычный exceptional CFG;
+  - super.property через native accessor использует HomeObject base и текущий this;
+  - accessor function handles принадлежат тому же heap;
+  - no raw callback pointer в descriptor;
+  - descriptor lookup bounded prototype depth;
+  - DefineOwnDataProperty остаётся отдельно от ordinary Set;
+  - array length invariants сохраняются.
+
+  12. Promise runtime
+
+  Реализовать heap-backed Promise object с internal record:
+
+  PromiseRecord:
+      state = pending | fulfilled | rejected
+      result: Value
+      fulfill_reactions: handle list
+      reject_reactions: handle list
+      handled: bool
+
+  Поддержать:
+
+  new Promise(function (resolve, reject) { ... });
+  Promise.resolve(value);
+  Promise.reject(reason);
+  promise.then(onFulfilled, onRejected);
+  promise.catch(onRejected);
+  promise.finally(onFinally);
+  queueMicrotask(callback);
+
+  Пока не поддерживать species, Promise subclassing, combinators и общий iterator
+  protocol.
+
+  Требования:
+
+  - settlement ровно один раз;
+  - resolve/reject functions используют once guard;
+  - executor вызывается синхронно;
+  - executor throw вызывает reject;
+  - reactions всегда выполняются через FIFO microtask queue;
+  - handler, добавленный к settled promise, также ставится в queue;
+  - self-resolution создаёт rejected TypeError;
+  - другой VM Promise корректно adopted;
+  - thenable assimilation:
+      - прочитать then ровно один раз;
+      - callable then обрабатывается через queued resolution job;
+      - once guard защищает resolve/reject;
+      - thrown get/call отвергает Promise;
+
+  - rejection сохраняет исходный Value/Error identity;
+  - handler return resolves result promise;
+  - handler throw rejects result promise;
+  - отсутствующий handler пропускает fulfillment/rejection;
+  - finally сохраняет value/reason, если callback успешно завершается;
+  - finally throw/rejected result заменяет completion;
+  - Promise принадлежит ровно одному session/heap.
+
+  Jobs/reactions/Promise records используют handles, не shared_ptr cycles и не frame
+  addresses.
+
+  13. FIFO jobs и resource reservations
+
+  Добавить bounded per-session queues/arenas:
+
+  - Promise records;
+  - reaction records;
+  - microtask jobs;
+  - suspended continuations;
+  - native resolver slots;
+  - external completion inbox;
+  - timer records.
+
+  Добавить limits:
+
+  maximum_promises
+  maximum_reactions
+  maximum_jobs
+  maximum_suspended_continuations
+  maximum_suspended_registers
+  maximum_persistent_handles
+  maximum_native_payloads
+  maximum_native_operations
+  maximum_microtasks_per_checkpoint
+  maximum_cumulative_session_instructions
+
+  Требования:
+
+  - reaction registration резервирует требуемый work slot;
+  - settlement не теряет уже зарегистрированную reaction из-за поздней allocation
+    failure;
+
+  - await атомарно резервирует continuation и reaction до suspension;
+  - low-limit fault безопасно проходит catch/finally либо reject async result;
+  - corrupted/stale handle остаётся fatal internal error;
+  - emergency Error reserve сохраняется;
+  - infinite microtask chain ограничивается fairness budget;
+  - yielded session можно продолжить следующим run_until_idle;
+  - deterministic queue ordering покрыто тестами.
+
+  14. Async functions and methods
+
+  Поддержать:
+
+  async function load(value: number) {
+      const result = await NativeDemo.later(value);
+      return result + 1;
+  }
+
+  class Example {
+      async method(value: number) {
+          await Promise.resolve(undefined);
+          return value;
+      }
+
+      static async create(value: number) {
+          return await NativeDemo.later(value);
+      }
+  }
+
+  Не поддерживать async constructors, arrows, generators, async generators и
+  top-level await.
+
+  Semantics:
+
+  - вызов async function немедленно создаёт result Promise;
+  - defaults/body выполняются синхронно до первого await/completion;
+  - любой parameter/default/body throw превращается в rejection;
+  - return resolves result Promise;
+  - implicit return resolves undefined;
+  - await выполняет PromiseResolve semantics;
+  - даже already-fulfilled value возобновляет function только microtask-ом;
+  - rejected await входит в существующий exception/finally dispatcher как throw на
+    exact await span;
+
+  - this, newTarget, current function, HomeObject и lexical cells сохраняются;
+  - async method после await продолжает корректно выполнять super property call;
+  - finally после await может заменить return/throw;
+  - nested functions не наследуют чужое async/newTarget state.
+
+  15. Suspended frames
+
+  Не сохранять raw pointer/reference на vector frame либо bytecode Function.
+
+  Использовать generation-safe:
+
+  ContinuationHandle {index, generation}
+
+  SuspendedFrame:
+      function index/module identity
+      current function handle
+      resume pc
+      registers
+      locals/captured lexical cells
+      original argument vector
+      this Value + initialization state
+      newTarget
+      constructor/completion policy
+      current exception
+      pending finally stack
+      await destination
+      exact await SourceSpan
+      result Promise handle
+
+  На fulfillment job:
+
+  - восстановить frame;
+  - записать result в await destination;
+  - продолжить с canonical next instruction.
+
+  На rejection job:
+
+  - восстановить incoming register state;
+  - направить reason через существующий exceptional CFG;
+  - использовать exact await span;
+  - не помечать fulfillment destination initialized.
+
+  16. Async bytecode and verifier
+
+  Добавить операции либо эквивалентную verified metadata model:
+
+  make_async_closure
+  make_async_method
+  await rDestination, rAwaited
+  load_host_binding rDestination, binding_index
+
+  Existing return_value/throw_value могут использовать async metadata для
+  resolve/reject result Promise.
+
+  Verifier проверяет:
+
+  - все новые raw enum values;
+  - FunctionFlavor/ConstructorKind compatibility;
+  - async function/method non-constructability;
+  - async method required HomeObject;
+  - async function no HomeObject;
+  - async class constructor запрещён;
+  - make_async_* pairing с direct-child/capture relation;
+  - await только в async_function/async_method;
+  - await register roles;
+  - canonical resume pc;
+  - fulfillment/rejection register states;
+  - exceptional edge использует incoming state;
+  - continuation/register/local/job resource limits;
+  - binding indices/kinds/hash manifest;
+  - corrupted native/async binding image отклоняется до dispatch;
+  - deterministic dump показывает function flavor, host binding indices,
+    await operation и exact spans.
+
+  Не делать async через textual state-machine TS rewrite либо host callback.
+
+  17. Native async bridge
+
+  Binding descriptor должен позволять:
+
+  library.async_function<&native_later>("later", args("value"));
+
+  Native async call:
+
+  1. валидирует/copy-конвертирует arguments на owner thread;
+  2. создаёт VM Promise;
+  3. создаёт generation-safe resolver token;
+  4. резервирует completion slot;
+  5. передаёт host operation только copy-safe data/token;
+  6. немедленно возвращает Promise.
+
+  Token:
+
+  AsyncResolverToken:
+      session/isolate id
+      resolver slot
+      generation
+
+  External thread может только публиковать:
+
+  post_resolve(token, HostValue);
+  post_reject(token, HostError);
+
+  Запрещено передавать через thread boundary:
+
+  - runtime::Value;
+  - HeapRef/ObjectHandle;
+  - Local/Persistent;
+  - lexical cell;
+  - frame/continuation pointer;
+  - callback-local string_view.
+
+  HostValue поддерживает copy-safe primitives/string и explicit off-heap/native
+  ownership records.
+
+  Owner thread:
+
+  - импортирует completion из inbox;
+  - проверяет generation/session;
+  - конвертирует HostValue;
+  - settles Promise;
+  - ставит reactions в FIFO queue.
+
+  Требования:
+
+  - completion и cancellation/close используют один terminal CAS;
+  - late/stale completion безопасно отвергается;
+  - reactor/worker никогда не исполняет TS;
+  - blocking native callback на mutator запрещён;
+  - session termination инвалидирует tokens;
+  - operation/library pin живёт до terminal completion;
+  - exactly-once tests обязательны.
+
+  18. Event loop foundation and timers
+
+  Добавить platform-neutral backend interface и две реализации:
+
+  - NullBackend;
+  - deterministic ManualEventLoopBackend с manual monotonic clock.
+
+  Реальный libuv/IOCP backend в эту итерацию не требуется.
+
+  Поддержать:
+
+  queueMicrotask(callback);
+  setTimeout(callback, delay);
+  clearTimeout(id);
+
+  Semantics:
+
+  - timer callback является task, а не microtask;
+  - после каждого task выполняется microtask checkpoint;
+  - equal-deadline timers сохраняют FIFO insertion order;
+  - delay нормализуется детерминированно;
+  - clearTimeout идемпотентен;
+  - callback error возвращается через session error policy;
+  - ManualBackend позволяет тестам продвинуть время без sleep;
+  - run_until_idle не блокируется в ожидании будущего timer;
+  - RunStatus::waiting означает отсутствие runnable jobs при наличии external/timer
+    work;
+
+  - real-time sleeping не использовать в unit tests.
+
+  19. Minimal standard library manifest
+
+  Реализовать только реально работающую core поверхность:
+
+  - Promise;
+  - queueMicrotask;
+  - setTimeout/clearTimeout;
+  - injectable console.log/error с host sink;
+  - существующие undefined/NaN/Infinity.
+
+  Создать canonical runtime intrinsic/library manifest и сгенерировать
+  tsvm.core.generated.d.ts.
+
+  Не подключать полный upstream lib.es*.d.ts, если runtime не реализует его APIs.
+
+  Разделить:
+
+  - internal-slot/primitives implementation на C++;
+  - чистые высокоуровневые алгоритмы можно реализовать verified precompiled TS
+    bootstrap, если текущий subset достаточен;
+
+  - runtime behavior и declarations должны строиться из одной capability table.
+
+  Не добавлять Object/Array/Function constructors только для совпадения typings.
+
+  20. Frontend/binder/lowering
+
+  Frontend должен поддержать:
+
+  - async function declaration/expression;
+  - async instance/static methods;
+  - await;
+  - exact spans;
+  - host namespace symbols из immutable CompileEnvironment.
+
+  Binder должен:
+
+  - помечать async ownership structural metadata;
+  - разрешать await только в direct async function/method;
+  - не переносить await context в nested ordinary function;
+  - сохранять captures;
+  - сохранять HomeObject async methods;
+  - не разрешать async constructor;
+  - bind host roots как отдельный external-binding reference kind;
+  - не создавать refs из .d.ts runtime subtree;
+  - unknown host name выдаёт один diagnostic без cascade.
+
+  Lowering/compiler должны:
+
+  - сохранить async flavor;
+  - lower await в dedicated operation;
+  - emit required binding manifest;
+  - не переписывать async source в synthetic TS functions;
+  - сохранить exact call/await/native spans;
+  - не обходить unsupported async generator/arrow subtree.
+
+  21. Errors and spans
+
+  Catchable TypeError требуется для:
+
+  - wrong native argument type/range;
+  - overload ambiguity/no match;
+  - wrong/disposed native receiver;
+  - cross-isolate object conversion;
+  - read-only native property assignment;
+  - Promise self-resolution;
+  - non-callable Promise executor;
+  - invalid then behavior;
+  - async function construction attempt.
+
+  Catchable host/native Error требуется для:
+
+  - mapped std::exception;
+  - rejected async host operation.
+
+  Fatal internal error требуется для:
+
+  - corrupted binding index/hash after verification boundary;
+  - invalid native payload handle;
+  - invalid ContinuationHandle generation during dispatch;
+  - invalid FunctionFlavor/ConstructorKind;
+  - emergency reserve exhaustion.
+
+  Exact span/stack должны указывать на:
+
+  - native function call;
+  - native method/property operation;
+  - native construct;
+  - await expression;
+  - Promise executor/reaction call;
+  - async function call frame;
+  - timer callback;
+  - native reentry boundary.
+
+  22. Reentrancy and thread affinity
+
+  Реализовать explicit RunToken/invocation ownership.
+
+  Требования:
+
+  - один mutator одного Isolate;
+  - same-thread native -> TS reentry разрешён и bounded;
+  - unrelated direct API call во время active run отвергается как busy/reentrant misuse;
+  - external thread публикует только inbox work;
+  - context/library installation разрешена только в safe idle state;
+  - никаких recursive mutex как semantic model;
+  - callback не может сохранить NativeCallContext;
+  - session destruction ждёт/отменяет только собственные host records согласно
+    documented non-blocking policy;
+
+  - stale IsolateToken{id,generation} не адресует новый isolate.
+
+  23. Mandatory C++/TS integration test
+
+  Создать настоящий C++ type:
+
+  class NativeCounter {
+  public:
+      explicit NativeCounter(double start) : value_(start) {}
+
+      double value() const { return value_; }
+      void set_value(double value) { value_ = value; }
+
+      NativeCounter& add(double delta) {
+          value_ += delta;
+          return *this;
+      }
+
+      static double twice(double value) {
+          return value * 2;
+      }
+
+  private:
+      double value_;
+  };
+
+  double native_sum(double left, double right);
+  NativeAsyncResult<double> native_later(double value);
+
+  Зарегистрировать одной DSL declaration:
+
+  NativeDemo:
+      sum
+      later
+      Counter constructor
+      Counter.value property
+      Counter.add method
+      Counter.twice static method
+
+  Generator обязан выдать matching .d.ts и manifest.
+
+  Выполнить TS:
+
+  class Counter extends NativeDemo.Counter {
+      constructor(start: number = 0) {
+          super(start);
+          this.createdBy = new.target;
+      }
+
+      add(delta: number) {
+          super.add(delta * 2);
+          return this;
+      }
+
+      async addLater(delta: number) {
+          try {
+              const scaled = await NativeDemo.later(delta);
+              super.add(scaled);
+              return this.value;
+          } finally {
+              super.add(1);
+          }
+      }
+  }
+
+  function make(start: number) {
+      return new Counter(start);
+  }
+
+  async function main() {
+      const counter = make(5);
+
+      counter.add(2);
+
+      const observed = await counter.addLater(3);
+      await Promise.resolve(undefined);
+
+      return (counter instanceof Counter &&
+              counter instanceof NativeDemo.Counter &&
+              counter.createdBy === Counter &&
+              observed === 18 &&
+              counter.value === 19 &&
+              counter.add === Counter.prototype.add)
+          ? NativeDemo.sum(counter.value, 23)
+          : 0;
+  }
+
+  native_later(3) должен публиковать completion 9 через ManualEventLoopBackend.
+
+  C++ test должен:
+
+  1. создать Runtime/Isolate/Context;
+  2. установить NativeDemo;
+  3. compile/start/evaluate TS;
+  4. получить main через embedding API;
+  5. вызвать main из C++;
+  6. получить pending Promise;
+  7. проверить RunStatus::waiting до native completion;
+  8. опубликовать completion;
+  9. выполнить run_until_idle;
+  10. проверить fulfilled Promise result 42.
+
+  Дополнительно тем же session:
+
+  - получить Counter constructor из TS;
+  - вызвать construct из C++;
+  - вызвать instance method из C++;
+  - прочитать native property из C++;
+  - проверить instanceof и newTarget semantics;
+  - проверить, что TS exception, прошедший через native reentry, сохраняет identity.
+
+  Тест должен проходить без:
+
+  - compiler shortcut;
+  - TS wrapper generation;
+  - duplicate class identity;
+  - raw pointer в Value/bytecode;
+  - direct callback bypassing [[Call]]/[[Construct]].
+
+  24. Tests
+
+  Добавить отдельные suites.
+
+  Embedding:
+
+  - compile/evaluate/call/construct/get/set;
+  - repeated calls в одном heap;
+  - escaped closure invocation;
+  - explicit receiver;
+  - explicit newTarget;
+  - cross-isolate rejection;
+  - thrown Value identity;
+  - session busy/reentry rules;
+  - old Engine::execute regression.
+
+  Native functions:
+
+  - primitives/string/optional/null;
+  - range checks;
+  - overload specificity/ambiguity;
+  - native throw mapping;
+  - native -> TS nested call;
+  - recursive budget;
+  - library pin.
+
+  Native classes:
+
+  - constructor/method/static/property;
+  - extracted wrong receiver;
+  - TS extends native;
+  - super native method;
+  - most-derived newTarget;
+  - instanceof both classes;
+  - owned/shared/borrowed lifetimes;
+  - destructor exactly once;
+  - expired borrowed payload;
+  - same shared_ptr wrapper identity;
+  - low-allocation transactional install.
+
+  Promise/async:
+
+  - executor sync execution;
+  - resolve/reject once;
+  - FIFO then ordering;
+  - reactions created from reactions;
+  - adoption/self-cycle;
+  - thenable assimilation;
+  - catch/finally;
+  - async sync-prefix execution;
+  - defaults throw -> rejection;
+  - fulfilled await still asynchronous;
+  - await reject through catch/finally;
+  - await inside finally;
+  - finally replacing return/throw;
+  - captures/loop cells/registers after resume;
+  - async instance/static methods;
+  - this/newTarget/HomeObject/super after resume;
+  - construct async function rejection;
+  - multiple suspended functions.
+
+  Native async:
+
+  - fulfillment/rejection;
+  - external completion;
+  - cancellation/completion race;
+  - stale resolver generation;
+  - terminated session;
+  - no runtime Value across thread boundary;
+  - outstanding-operation limits;
+  - late library unload prevention.
+
+  Timers:
+
+  - task/microtask ordering;
+  - equal-deadline FIFO;
+  - clearTimeout;
+  - manual time;
+  - run status waiting/yielded/completed.
+
+  Verifier:
+
+  - invalid new FunctionFlavor values;
+  - incompatible ConstructorKind;
+  - malformed async method HomeObject;
+  - await in sync/script/constructor;
+  - invalid resume state;
+  - invalid host binding index/kind/hash;
+  - corrupted continuation/reaction/resolver handle;
+  - exceptional incoming register state;
+  - resource limits.
+
+  25. Lifetime/allocation accounting
+
+  Документировать и тестировать allocation units для:
+
+  - native function entry;
+  - native class atomic constructor/prototype graph;
+  - native methods/accessor descriptors;
+  - payload registry slots;
+  - weak wrapper identity entries;
+  - Promise records;
+  - reactions/jobs;
+  - suspended frames/register snapshots;
+  - persistent handles;
+  - native resolver/timer records.
+
+  Low limits должны безопасно срабатывать:
+
+  - при library installation;
+  - между class constructor и method publication;
+  - при native receiver allocation;
+  - при payload attachment;
+  - при Promise creation;
+  - при reaction registration;
+  - до await suspension;
+  - при completion materialization;
+  - при Error creation.
+
+  Failed transaction не публикует partial global/library/class binding.
+
+  26. Build and documentation
+
+  Регулярно собирать:
+
+  - Debug;
+  - Release;
+  - portable build без machine backend с /WX;
+  - Windows x64 machine backend;
+  - все CTest targets.
+
+  Добавить/обновить:
+
+  - README.md;
+  - docs/TSVM_TECHNICAL_DESIGN.md;
+  - docs/FRONTEND.md;
+  - docs/RUNTIME_SUBSET.md;
+  - docs/EMBEDDING.md;
+  - docs/NATIVE_BINDINGS.md;
+  - docs/ASYNC_RUNTIME.md;
+  - vm_demo;
+  - новый embedding/native_async demo;
+  - deterministic bindgen golden outputs.
+
+  Не ослаблять warnings либо тесты ради прохождения build.
+
+  27. Non-goals этой итерации
+
+  Не реализовывать:
+
+  - полный Node.js compatibility layer;
+  - filesystem/network/DNS/HTTP;
+  - libuv/IOCP/epoll backend;
+  - Buffer/ArrayBuffer/typed arrays;
+  - streams/EventEmitter;
+  - CommonJS/ES module loader;
+  - dynamic import/top-level await;
+  - async generators/generators;
+  - arrows и lexical arrow super/new.target;
+  - Promise species/subclassing;
+  - Promise all/race/any/allSettled;
+  - общий iterator protocol;
+  - workers/isolate pool;
+  - tracing GC/JIT suspension;
+  - Proxy/Symbol;
+  - arbitrary prototype mutation;
+  - public descriptor API;
+  - source-level accessors;
+  - dynamic DLL/plugin ABI;
+  - второй JavaScript engine.
+
+  Не создавать для non-goal интерфейсы/TODO/scaffolding.
+
+  28. Финальный отчёт
+
+  В конце показать:
+
+  - Runtime/Isolate/Context/ExecutionSession ownership;
+  - C++ -> TS call/construct path;
+  - TS -> native dispatcher path;
+  - FunctionFlavor/ConstructorKind compatibility table;
+  - native class constructor/prototype/payload layout;
+  - most-derived newTarget через TS -> native super;
+  - HomeObject native method resolution;
+  - accessor receiver semantics;
+  - ownership и wrapper identity policy;
+  - binding manifest/linking;
+  - generated .d.ts;
+  - deterministic bytecode/bindgen dump;
+  - Promise/reaction/job layout;
+  - suspended-frame representation;
+  - await fulfillment/rejection paths;
+  - native completion thread boundary;
+  - session run-state machine;
+  - allocation accounting;
+  - verifier corruption boundaries;
+  - mandatory Promise result 42;
+  - Debug/Release/portable /WX/full CTest results;
+  - сохранившиеся limitations.
+
+  Отдельно описать, что после этой итерации готово для следующего platform slice:
+
+  1. libuv либо IOCP/epoll/kqueue reactor backend;
+  2. off-heap ArrayBuffer/Buffer;
+  3. filesystem и TCP/DNS;
+  4. timers production backend;
+  5. streams, EventEmitter и backpressure;
+  6. module/package loader;
+  7. capability-based tsvm:fs/net/process;
+  8. optional Node-compatible facade.
+
+  Не начинать эти platform APIs до завершения и прохождения всех gates текущего
+  embedding/native/Promise slice.
